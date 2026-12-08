@@ -102,7 +102,7 @@ IS_RWT = bool(EMBEDDED_TOKEN)
 # из репозитория ({version, url?, notes?}). url можно оставить пустым — тогда показ без
 # ссылки на скачивание (просто «доступна новая версия»).
 # ВНИМАНИЕ: при релизе выставить реальный следующий номер (текущий публичный > 0.13.1).
-LAUNCHER_VERSION = '0.30.0'
+LAUNCHER_VERSION = '0.30.1'
 RELEASE_REF = 'state/launcher_release.json'
 # Use the published archive and digest together. The archive includes native game files.
 XENOMODS_VERSION = '1.1.0'
@@ -733,26 +733,34 @@ class Api:
         def is_fix(s):
             return core.is_fix_tier((packs.get(s) or {}).get('tier'))
 
-        merged, owner = {}, {}                  # rel -> sha; rel -> (источник, dev-дата)
+        # Слияние по месту на диске без учёта регистра (как в published_meta,
+        # overlay_fix_layers и _full_variant_descriptor): файл из фикса с другим
+        # регистром имени (mod_RefNews.scr vs Mod_RefNews.scr) на Windows заменяет
+        # базовый, а не добавляется вторым ключом.
+        merged, owner = {}, {}                  # rel.lower() -> (rel, sha); rel.lower() -> (источник, dev-дата)
+        mid_lo = mid.lower()
+        mid_pref = mid_lo + '/'
         for s in sorted((s for s in sources if not is_fix(s)), key=order):
             smt = mtimes.get(s) or {}
             for r, sha in (umap.get(s) or {}).items():
-                if r == mid or r.startswith(mid + '/'):
-                    merged[r] = sha
-                    owner[r] = (s, smt.get(r))
+                rk = r.replace('\\', '/').lower()
+                if rk == mid_lo or rk.startswith(mid_pref):
+                    merged[rk] = (r, sha)
+                    owner[rk] = (s, smt.get(r))
         for s in sorted((s for s in sources if is_fix(s)), key=order):
             p = packs.get(s) or {}
             parent = f"{p.get('camp')}/{p['fix_parent']}" if p.get('fix_parent') else None
             smt = mtimes.get(s) or {}
             for r, sha in (umap.get(s) or {}).items():
-                if not (r == mid or r.startswith(mid + '/')):
+                rk = r.replace('\\', '/').lower()
+                if not (rk == mid_lo or rk.startswith(mid_pref)):
                     continue
-                old = owner.get(r)
+                old = owner.get(rk)
                 if old and not core.fix_overrides(parent, smt.get(r), old[0], old[1]):
                     continue                    # исправление старше файла другого пака
-                merged[r] = sha
-                owner[r] = (s, smt.get(r))
-        return merged
+                merged[rk] = (r, sha)
+                owner[rk] = (s, smt.get(r))
+        return {r: sha for r, sha in merged.values()}
 
     def _camp_fix_sources(self, camp, mid, umap, only=None):
         """Паки исправлений сборки camp, у которых есть файлы в папке мода mid. Пак
@@ -762,12 +770,18 @@ class Api:
         сборки берёт файлы такого мода только из выбранного, и здесь так же."""
         packs = self._get_packs(self._token())
         out = set()
+        mid_lo = mid.lower()
+        mid_pref = mid_lo + '/'
         for key, p in packs.items():
             if p.get('camp') != camp or not core.is_fix_tier(p.get('tier')):
                 continue
             if only is not None and key not in only:
                 continue
-            if any(r == mid or r.startswith(mid + '/') for r in (umap.get(key) or {})):
+            if any(
+                r.replace('\\', '/').lower() == mid_lo
+                or r.replace('\\', '/').lower().startswith(mid_pref)
+                for r in (umap.get(key) or {})
+            ):
                 out.add(key)
         return out
 

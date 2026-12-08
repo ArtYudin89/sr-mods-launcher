@@ -909,6 +909,53 @@ with TemporaryDirectory() as scratch:
           core.install_verified_zip(archive, mods, digest, lambda: False, docs_dir='XenoMods'))
     check('уведомление автора сохранено', 'author notice', (mods / 'XenoMods' / 'LICENSE').read_text())
 
+print('\n=== Регистр имени файла между базой, фиксом и диском (Reflection/RefNews) ===')
+a_ci = fresh_api()
+a_ci._packs_cache = {
+    'redux/reflection_installer': {'camp': 'redux', 'tier': 'mod', 'load_order': 130, 'fix_parent': None},
+    'redux/reflection_fixes': {'camp': 'redux', 'tier': 'fix', 'load_order': 140, 'fix_parent': 'reflection_installer'},
+}
+a_ci._token = lambda: ''
+a_ci._get_packs = lambda tok=None: a_ci._packs_cache
+a_ci._pub_mtimes_all = {
+    'redux/reflection_installer': {'Reflection/RefNews/DATA/Script/mod_RefNews.scr': 100},
+    'redux/reflection_fixes': {'Reflection/RefNews/DATA/Script/Mod_RefNews.scr': 200},
+}
+umap_ci = {
+    'redux/reflection_installer': {
+        'Reflection/RefNews/ModuleInfo.txt': 'MI',
+        'Reflection/RefNews/DATA/Script/mod_RefNews.scr': 'OLD_SHA',
+    },
+    'redux/reflection_fixes': {
+        'Reflection/RefNews/DATA/Script/Mod_RefNews.scr': 'NEW_SHA',
+    },
+}
+merged_ci = a_ci._merged_camp_files(
+    'Reflection/RefNews', umap_ci, {'redux/reflection_installer', 'redux/reflection_fixes'}
+)
+check('фикс с другим регистром заменяет базовый файл, а не плодит дубль',
+      2, len(merged_ci))
+check('в слитом наборе лежит версия фикса',
+      'NEW_SHA', next(v for k, v in merged_ci.items() if k.lower().endswith('mod_refnews.scr')))
+disk_ci = {
+    'Reflection/RefNews/ModuleInfo.txt': 'MI',
+    'Reflection/RefNews/DATA/Script/mod_RefNews.scr': 'NEW_SHA',
+}
+check('plan_actionable_sha сопоставляет диск без учёта регистра — 0 ложных обновлений',
+      0, core.plan_actionable_sha(merged_ci, {}, disk_ci))
+disk_ci_old = {
+    'Reflection/RefNews/ModuleInfo.txt': 'MI',
+    'Reflection/RefNews/DATA/Script/mod_RefNews.scr': 'OLD_SHA',
+}
+check('plan_actionable_sha видит реальное обновление при разном регистре',
+      1, core.plan_actionable_sha(merged_ci, {}, disk_ci_old))
+check('plan_actionable_sha учитывает снимок без учёта регистра (player_only не обновление)',
+      0, core.plan_actionable_sha(
+          {'Reflection/RefNews/DATA/Script/Mod_RefNews.scr': 'OLD_SHA'},
+          {'Reflection/RefNews/DATA/Script/mod_RefNews.scr': 'OLD_SHA'},
+          {'Reflection/RefNews/DATA/Script/MOD_REFNEWS.SCR': 'PLAYER_SHA'},
+      ))
+
 print(f'\n===== ИТОГ: PASS={len(PASS)}  FAIL={len(FAIL)} =====')
 if FAIL:
     print('ПРОВАЛЫ:', FAIL); sys.exit(1)

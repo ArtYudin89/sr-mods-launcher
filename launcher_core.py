@@ -1512,9 +1512,12 @@ def plan_actionable_sha(theirs, base, disk, force_rels=None):
     влияет, т.к. отличие засчитывается всегда."""
     n = 0
     force_rels = force_rels or set()
+    base_ci = {k.replace('\\', '/').lower(): v for k, v in (base or {}).items()}
+    disk_ci = {k.replace('\\', '/').lower(): v for k, v in (disk or {}).items()}
     for rel, tsha in theirs.items():
-        bsha = base.get(rel)
-        msha = disk.get(rel)
+        rk = rel.replace('\\', '/').lower()
+        bsha = base_ci.get(rk)
+        msha = disk_ci.get(rk)
         if msha is None:
             n += 1                       # add: файла новой версии нет на диске
         elif msha == tsha:
