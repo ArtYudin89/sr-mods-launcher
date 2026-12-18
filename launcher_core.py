@@ -495,13 +495,16 @@ def _parallel_fetch_extract(need, mods_dir, tmp, resolver, log,
 # Имена корня игры — небольшой фиксированный набор; всё прочее в папке мода — это мод.
 # xenonative / xenonative.ini — загрузчик нативных плагинов XenoNative (Xenomorphchyma):
 # лежит рядом с Rangers.exe вместе с dsound.dll и XenoCore.dll (их ведёт ROOT_EXTS).
+# fhdnative / fhdnative.ini — загрузчик нативных плагинов FHDNative (Prolog_D):
+# лежит рядом с Rangers.exe вместе с version.dll и FHDCore.dll (их ведёт ROOT_EXTS).
 ROOT_DIRS = {'cfg', 'data', 'matrix', 'soundtrack', 'help', 'man', 'build', 'dist',
-             'xenonative'}
+             'xenonative', 'fhdnative'}
 ROOT_FILES = {
     'rangers.exe', 'cassandra.exe', 'manualrus.exe', 'matrixgame.dll',
     'build version.txt', 'cachedata.txt', 'cfg.txt', 'cfg.dat', 'lang.txt',
     'main.txt', 'changelog_rus.txt', 'generatemergedcfg.bat',
     'install.txt', 'install_russian.txt', 'readme_ru_ru.txt', 'xenonative.ini',
+    'fhdnative.ini',
 }
 ROOT_EXTS = {'.dll'}        # libogg-0.dll, zlib.dll, steam_api.dll … — в корень игры
 

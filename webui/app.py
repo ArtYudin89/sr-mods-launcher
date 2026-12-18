@@ -102,7 +102,7 @@ IS_RWT = bool(EMBEDDED_TOKEN)
 # из репозитория ({version, url?, notes?}). url можно оставить пустым — тогда показ без
 # ссылки на скачивание (просто «доступна новая версия»).
 # ВНИМАНИЕ: при релизе выставить реальный следующий номер (текущий публичный > 0.13.1).
-LAUNCHER_VERSION = '0.30.1'
+LAUNCHER_VERSION = '0.30.2'
 RELEASE_REF = 'state/launcher_release.json'
 # Use the published archive and digest together. The archive includes native game files.
 XENOMODS_VERSION = '1.1.0'

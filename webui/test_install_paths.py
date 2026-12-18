@@ -78,6 +78,25 @@ check('файл условий действительно ставится ря�
       MODS.parent / 'XenoNative' / 'LICENSE-XenoNative.txt',
       core.install_target('Solar_unpacked/XenoNative/LICENSE-XenoNative.txt', MODS))
 
+# ── FHDNative (Prolog_D) — загрузчик в корне игры, рядом с Rangers.exe ────────
+check('FHDNative.ini — в корень игры', ('root', 'FHDNative.ini'),
+      core.install_route('FHDNative.ini'))
+check('FHDNative.ini из распакованного архива — в корень игры',
+      MODS.parent / 'FHDNative.ini',
+      core.install_target('FHD_Artifacts_0.9(exe)_unpacked/FHDNative.ini', MODS))
+check('version.dll — в корень игры', ('root', 'version.dll'),
+      core.install_route('version.dll'))
+check('FHDCore.dll — в корень игры', ('root', 'FHDCore.dll'),
+      core.install_route('FHDCore.dll'))
+check('FHDNative/symbols.ini — в папку загрузчика в корне игры',
+      ('root', 'FHDNative/symbols.ini'),
+      core.install_route('FHDNative/symbols.ini'))
+check('FHDNative плагин — в _base, не мод', '_base',
+      core.mod_key('FHDNative/Plugins/FHDResolverProbe/FHDResolverProbe.FHDPlugin.dll'))
+check('FHDNative плагин ставится в корень игры',
+      MODS.parent / 'FHDNative' / 'Plugins' / 'FHDResolverProbe' / 'FHDResolverProbe.FHDPlugin.dll',
+      core.install_target('FHD_Artifacts_0.9(exe)_unpacked/FHDNative/Plugins/FHDResolverProbe/FHDResolverProbe.FHDPlugin.dll', MODS))
+
 # ── Мод — папка с ModuleInfo.txt: подпапки мода (не только DATA/CFG) — его же ─────
 _mk = core.mod_keyer(['Mods/Solar/SolUtilities/ModuleInfo.txt',
                       'Mods/Solar/SolUtilities/Native/SolEngine.XenoPlugin.dll',
