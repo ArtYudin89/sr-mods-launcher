@@ -956,6 +956,38 @@ check('plan_actionable_sha учитывает снимок без учёта р�
           {'Reflection/RefNews/DATA/Script/MOD_REFNEWS.SCR': 'PLAYER_SHA'},
       ))
 
+print('=== Universe Mercs ===')
+import universe_mercs as mercs
+merc_api = fresh_api('universe', [])
+merc_api.config = {}
+merc_api.profile['mods'] = []
+merc_api._catalog_cache = core.ModCatalog({
+    'mods': {mercs.MODS[0]: {'name': 'ShuMercs'}},
+    'author_packs': {'universe_mercs': {'mods': list(mercs.MODS), 'revision': 'main'}}})
+results = merc_api.get_all_mods()['mods']
+check('Старый ShuMercs и набор Whisky доступны отдельно',
+      ['author:universe_mercs', mercs.MODS[0]], [row['id'] for row in results])
+check('Все четыре имени доступны для поиска', True,
+      all(mid.split('/')[-1] in results[0]['desc'] for mid in mercs.MODS))
+check('Нельзя подменить ревизию из интерфейса', False,
+      merc_api.install_universe_mercs('0' * 40)['ok'])
+with TemporaryDirectory() as game:
+    merc_api.profile['game_path'] = game
+    mods = Path(game) / 'Mods'
+    dll = mods / mercs.MODS[0] / 'DATA/Script/ShuMercs_Renovation.dll'
+    dll.parent.mkdir(parents=True)
+    for mid in mercs.MODS:
+        (mods / mid).mkdir(parents=True, exist_ok=True)
+        (mods / mid / 'ModuleInfo.txt').touch()
+    check('Старый ShuMercs обновляется как раньше', False, merc_api._is_frozen(mercs.MODS[0]))
+    dll.touch()
+    check('Комплект Whisky участвует в проверке', False,
+          any(merc_api._is_frozen(mid) for mid in mercs.MODS))
+    with patch.object(threading, 'Thread'):
+        check('Обычное обновление принимает комплект', True,
+              merc_api.start_merge(['d:' + mid for mid in mercs.MODS])['ok'])
+        check('Для четырёх модов одна загрузка', [('mercs', mods)], merc_api._merge_queue)
+
 print(f'\n===== ИТОГ: PASS={len(PASS)}  FAIL={len(FAIL)} =====')
 if FAIL:
     print('ПРОВАЛЫ:', FAIL); sys.exit(1)

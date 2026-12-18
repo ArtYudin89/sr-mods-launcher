@@ -768,7 +768,7 @@ def list_unit_mods(repo, camp, unit, token):
 def reconstruct_unit(repo, camp, unit, mods_dir, token, progress_cb=None,
                      log=print, tmp_dir=None, dry_run=False, mod=None, should_cancel=None,
                      part_cb=None, byte_cb=None, sha_sink=None, skip_present=False,
-                     fork_files=None, fork_index=None, chunk_cb=None, vlog=None):
+                     fork_files=None, fork_index=None, chunk_cb=None, vlog=None, skip_mods=None):
     """Собрать юнит (или один мод mod=mod_key) из HF: код И ассеты берутся из
     content-addressed чанков asset_index по code.manifest + assets.manifest.
     mod=None -> весь юнит; mod='Кат/Имя' или '_base' -> только этот мод.
@@ -820,6 +820,8 @@ def reconstruct_unit(repo, camp, unit, mods_dir, token, progress_cb=None,
     need = {}    # chunk -> {sha256: [(relpath, kind), ...]}
     per_mod = {}                 # mod_key -> [файлов всего, файлов к скачиванию]
     for relpath, (sh, kind) in eff.items():
+        if skip_mods and mod_of(relpath) in skip_mods:
+            continue
         if install_route(relpath)[0] is not None:
             row = per_mod.setdefault(mod_of(relpath), [0, 0])
             row[0] += 1
@@ -1210,9 +1212,17 @@ def _fetch_json(ref, repo=None, token=None):
     raise FileNotFoundError(ref)
 
 
+class ModCatalog(dict):
+    """Keep direct author downloads out of normal variant and update resolution."""
+
+    def __init__(self, data):
+        super().__init__(data.get('mods', {}))
+        self.author_packs = data.get('author_packs') or {}
+
+
 def load_catalog(ref='descriptors/catalog.json', repo=None, token=None):
     """Каталог модов: {mod_id: {name, author, default_source, versions_differ, variants}}."""
-    return _fetch_json(ref, repo, token).get('mods', {})
+    return ModCatalog(_fetch_json(ref, repo, token))
 
 
 def load_descriptor(ref, repo=None, token=None):
@@ -1834,7 +1844,8 @@ def read_module_info(modinfo_path):
     Повторяющиеся ключи склеиваются переводом строки. {} при ошибке."""
     out = {}
     try:
-        b = open(modinfo_path, 'rb').read()
+        with open(modinfo_path, 'rb') as stream:
+            b = stream.read()
         if b[:2] in (b'\xff\xfe', b'\xfe\xff'):
             txt = b.decode('utf-16', 'replace')
         else:

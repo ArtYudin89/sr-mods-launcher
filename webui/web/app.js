@@ -2350,6 +2350,22 @@ function updateAddButton() {
   const external = $('addOverlay').dataset.mode === 'search' && SELECTED_SEARCH?.authorPack;
   $('addOkBtn').textContent = external ? trUI('Установить…') : trUI('Добавить');
 }
+function confirmMercsInstall(pack) {
+  const body = [
+    `<b>${esc(pack.name)}</b><br>${esc(pack.desc)}`,
+    trUI('Загрузка напрямую с GitHub Whisky для личной игры. В комплект входит DLL.'),
+    trUI('Прежние файлы сохранятся в UniverseMercs-backup-… рядом с игрой. Лаунчер не заменит Rangers.exe и не изменит список включённых модов.'),
+    trUI('Для игры нужны ExpPanel, UtilityFunctionsPack, ExpHullsBases, ExpPilotBridge и ExpRepair. Для значков нужен NotSoMiniIcons.'),
+    trUI('Не включайте RiseOfTheProtectorate вместе с ZelDomiks или AMod_Invaders.'),
+  ].join('<br><br>');
+  confirmBox(trUI('Установить Universe Mercs?'), body, async () => {
+    try {
+      const result = await api().install_universe_mercs(pack.revision);
+      if (!result?.ok) { toast(result?.error || trUI('Не удалось начать установку Universe Mercs.'), 'err'); return; }
+      hide('addOverlay');
+    } catch (e) { toast(trUI('Не удалось начать установку Universe Mercs.'), 'err'); }
+  }, null, {okLabel: trUI('Скачать и установить'), cancelLabel: trUI('Отмена')});
+}
 function confirmXenoModsInstall() {
   confirmBox(trUI('Установить XenoMods?'),
     trUI('Лаунчер скачает архив автора (382 МБ) и установит моды и загрузчик XenoNative в папку игры. При конфликте с установленными файлами установка остановится.'),
@@ -2449,7 +2465,8 @@ async function doAdd() {
   }
   if (mode === 'search') {
     if (!SELECTED_SEARCH) { toast(trUI('Выберите мод из списка'), 'err'); return; }
-    if (SELECTED_SEARCH.authorPack) { confirmXenoModsInstall(); return; }
+    if (SELECTED_SEARCH.id === 'author:universe_mercs') { confirmMercsInstall(SELECTED_SEARCH); return; }
+    if (SELECTED_SEARCH.id === 'author:xenomods') { confirmXenoModsInstall(); return; }
     payload = { mode: 'search', id: SELECTED_SEARCH.id,
       source: SELECTED_SEARCH.source || '', name: SELECTED_SEARCH.name };
   } else if (mode === 'fork') {
@@ -2989,7 +3006,7 @@ function openCtxMenu(e, iid) {
     $('ctxNote').textContent = trUI('📝 Заметка…');   // заметка всегда для одной строки — без (N)
   }
   // «Посмотреть план обновления» — только для строк с обновлением (значок ⬆) и мержимых
-  const canPlan = !!(n && n.mergeable && n.status_class === 'upd');
+  const canPlan = !!(n && n.mergeable && !n.managed_by_mercs && n.status_class === 'upd');
   $('ctxPlan').style.display = canPlan ? '' : 'none';
   $('ctxPlanSep').style.display = canPlan ? '' : 'none';
   $('ctxRemoveOne').style.display = (ctxPidx !== null) ? '' : 'none';   // убрать эту строку
@@ -3147,6 +3164,9 @@ function cardInfoRows(i, mid) {
       <button class="mini card-note" data-mid="${esc(mid)}" title="Изменить заметку">✎ заметка</button></div></div>`);
     // 🔒 «не обновлять» — прямо из карточки (отзыв 1)
     const frz = !!node.frozen;
+    if (node.managed_by_mercs) {
+      rows.push(`<div class="i-row"><div class="i-k">Universe Mercs</div><div class="i-v">${trUI('Все четыре мода обновляются вместе. Блокировка одного приостанавливает обновление комплекта.')}</div></div>`);
+    }
     rows.push(trUI`<div class="i-row"><div class="i-k">Обновления</div><div class="i-v">${frz
       ? trUI('<span class="badge b-frozen">🔒 не обновляется</span>')
       : trUI('<span class="sub">обновляется как обычно</span>')}

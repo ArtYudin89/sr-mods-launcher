@@ -35,6 +35,7 @@ else:
     ROOT = Path(__file__).resolve().parent.parent         # корень репозитория
     sys.path.insert(0, str(ROOT))                         # чтобы найти launcher_core
 import launcher_core as core  # noqa: E402
+import universe_mercs  # noqa: E402
 
 WEB_DIR = BUNDLE / 'web'
 
@@ -102,7 +103,7 @@ IS_RWT = bool(EMBEDDED_TOKEN)
 # из репозитория ({version, url?, notes?}). url можно оставить пустым — тогда показ без
 # ссылки на скачивание (просто «доступна новая версия»).
 # ВНИМАНИЕ: при релизе выставить реальный следующий номер (текущий публичный > 0.13.1).
-LAUNCHER_VERSION = '0.30.2'
+LAUNCHER_VERSION = '0.31.0'
 RELEASE_REF = 'state/launcher_release.json'
 # Use the published archive and digest together. The archive includes native game files.
 XENOMODS_VERSION = '1.1.0'
@@ -885,10 +886,45 @@ class Api:
         threading.Thread(target=self._check_updates_worker, daemon=True).start()
         return {'ok': True}
 
+    def _check_mercs(self, mods_dir):
+        """One author request per explicit check, no requests for ordinary camp copies."""
+        self._mercs_pending = None
+        members = universe_mercs.managed(mods_dir)
+        if not members:
+            return members, {}, True
+        blocked = sorted(mid for mid in members if self._is_frozen(mid))
+        if blocked:
+            self.log('Universe Mercs · 🔒 ' + ', '.join(blocked))
+            return members, {}, True
+        try:
+            manifest = universe_mercs.latest(self.should_cancel)
+            root = mods_dir.parent.resolve()
+            pending, retired = universe_mercs.needed(root, manifest, self.should_cancel, self.log)
+            if pending or retired:
+                self._mercs_pending = (root, manifest)
+                size = sum(spec[0] for spec in pending.values())
+                self.log(f'Universe Mercs {manifest.version} · {len(pending)} ZIP · {size:,} B')
+                return members, {mid: {'camp': 'Universe Mercs', 'version': manifest.version,
+                                       'n': len(pending) + len(retired)} for mid in members}, True
+            return members, {}, True
+        except core.OperationCancelled:
+            raise
+        except Exception as exc:
+            self.log(f'Universe Mercs: {exc}')
+            return members, {}, False
+
     def _check_updates_worker(self):
         error = False
         try:
             mods_dir = self._mods_dir()
+            mercs, author_updates, author_ok = self._check_mercs(mods_dir)
+            for mid in mercs:
+                self._updates.pop(mid, None)
+            self._updates.update(author_updates)
+            if mercs and set(core.scan_installed_mods(mods_dir)) <= mercs:
+                self._updates = author_updates
+                self._finish_mercs_check(author_updates, author_ok)
+                return
             cat = self._catalog_for(self._repo(), self._token())
             self.log('Смотрю, какие моды стоят в игре…')
             self.vlog('Считаю отпечатки файлов в папке модов — по ним видно, что '
@@ -918,6 +954,10 @@ class Api:
             # ПЕРВОЙ сборке списка, где он есть, и только один раз (дедуп за один проход).
             order = self._update_order()
             if not order:
+                if mercs:
+                    self._updates = author_updates
+                    self._finish_mercs_check(author_updates, author_ok)
+                    return
                 self.log('Не удалось понять, из какой сборки моды, — сравнивать не с чем.')
                 self._finish_check('Не удалось определить базовую сборку.', error=True)
                 return
@@ -936,7 +976,7 @@ class Api:
             # доступные на сервере блобы: файлы, которых нет на HF, скачать нельзя →
             # не считаем их обновлением (иначе вечный ложный «⬆ обновление»)
             avail = set()
-            complete = bool(cat)
+            complete = bool(cat) and author_ok
             try:
                 cidx = core.load_chunk_index(repo=self._repo(), token=self._token())
                 avail |= set(cidx.get('blobs', {}))
@@ -951,7 +991,7 @@ class Api:
             for fidx in self._idx_by_repo.values():
                 fork_blobs |= set((fidx or {}).get('blobs', {}))
             avail |= fork_blobs
-            ups = {}
+            ups = dict(author_updates)
             frozen_n = 0
             unavail = 0
             mid_camp = {}                        # мод с диска -> сборка (для сводки в журнале)
@@ -968,6 +1008,9 @@ class Api:
             for mid, m in idx.get('mods', {}).items():
                 if self.should_cancel():
                     raise core.OperationCancelled()
+                if mid in mercs:
+                    mid_camp[mid] = 'Universe Mercs'
+                    continue
                 if self._is_frozen(mid):       # 🔒 «не обновлять» — даже не сверяем
                     frozen_n += 1
                     # в сводке «сколько модов сборки стоит» он всё равно должен быть
@@ -1041,7 +1084,7 @@ class Api:
                           f'нельзя, поэтому в обновления они не идут.')
             for pm in self.profile.get('mods', []):
                 if pm.get('type') == 'desc':
-                    pm['update_available'] = bool(pm.get('id') in ups)
+                    pm['update_available'] = (pm.get('id') or '').split('@')[0] in ups
             if ups:
                 status = f'Доступны обновления: {len(ups)}'
                 self.log(f'Проверка закончена: обновить можно {len(ups)} '
@@ -1094,7 +1137,8 @@ class Api:
         """«Сколько модов какой сборки стоит в игре» — строка, ради которой авторы
         модов вообще открывают журнал: сразу видно, что у игрока за набор.
         Знаменатель — сколько модов эта сборка раздаёт всего."""
-        total = {}                                 # сборка -> {базовые id модов сборки}
+        # Author packs are outside the regular catalog variants.
+        total = {'Universe Mercs': set(universe_mercs.MODS)}
         for k, e in cat.items():
             bid = k.split('@', 1)[0]
             for v in e.get('variants', []):
@@ -1114,6 +1158,14 @@ class Api:
             self.log(f'Не опознано: {len(other)} {core.plural_mods(len(other))} '
                      f'— их нет в каталоге сборок (поставлены вручную или сняты с раздачи).')
             self.vlog('Не опознаны: ' + ', '.join(sorted(other)))
+
+    def _finish_mercs_check(self, updates, ok):
+        status = f'Доступны обновления: {len(updates)}' if updates else 'Обновлений не найдено.'
+        if not ok:
+            status = 'Проверка завершена частично. Подробности в журнале.'
+        self.log(status)
+        self._emit('tree_dirty')
+        self._finish_check(status, error=not ok)
 
     def _finish_check(self, status, error=False):
         self.busy = False
@@ -2247,6 +2299,12 @@ class Api:
                         'source': e.get('default_source', ''),
                         'in_profile': k.split('@', 1)[0] in added})
         out.sort(key=lambda m: m['name'].lower())
+        pack = universe_mercs.release(cat)
+        if pack:
+            out.insert(0, {'id': 'author:universe_mercs', 'authorPack': True,
+                           'name': 'Universe Mercs',
+                           'desc': 'Whisky · ' + ', '.join(mid.split('/')[-1] for mid in pack['mods']),
+                           'revision': pack['revision']})
         return {'ok': True, 'mods': out, 'count': len(out)}
 
     def _profile_mod_ids(self):
@@ -2583,6 +2641,9 @@ class Api:
             return name
         leaf = name.split('/')[-1]
         hits = [k for k in cat if k.split('/')[-1] == leaf]
+        mid = 'ShusRangers/' + leaf
+        if mid in universe_mercs.MODS and mid in universe_mercs.managed(self._mods_dir()):
+            return mid
         return hits[0] if len(hits) == 1 else ''
 
     def _camp_variants(self, ce, camp):
@@ -2694,6 +2755,7 @@ class Api:
         enabled = set(self.profile.get('enabled', []))
         catalog = self._catalog_cache or {}
         idx_mods = (self._disk_index or {}).get('mods', {})
+        mercs = universe_mercs.managed(self._mods_dir())
 
         def status_of(m, on_disk):
             if m.get('update_available'):
@@ -2846,7 +2908,10 @@ class Api:
                 if not show_hidden:
                     continue                       # скрытый мод — не показываем в списке
             frozen = self._is_frozen(mid) if mid else False
-            if frozen and sc in ('ok', 'upd'):
+            if mid in mercs and not frozen:
+                version = self._updates.get(mid, {}).get('version')
+                sc, st = ('upd', f'⬆ Universe Mercs {version}') if version else ('ok', 'Universe Mercs')
+            elif frozen and sc in ('ok', 'upd'):
                 # у замороженного мода пометки «⬆ обновление» быть не должно даже если она
                 # осталась от проверки ДО пометки — иначе игрок снова видит то, от чего ушёл
                 sc, st = 'frozen', '🔒 не обновляется'
@@ -2864,6 +2929,7 @@ class Api:
                 'full_desc': (self._full_desc_of(mid) if (mid and desc_in_list) else ''),
                 'hidden': meta['hidden'],
                 'frozen': frozen,
+                'managed_by_mercs': mid in mercs,
                 'frozen_by_hidden': bool(frozen and not meta['frozen']),
                 'tags': meta['tags'],
                 'note': meta['note'],
@@ -2874,7 +2940,7 @@ class Api:
                 'labels': (self._camps_of(mid) if mid else []),   # сборки-метки (бейджи)
                 'variants': (self._variants_of(mid) if mid else []),  # Pol/Shu-переключатель
                 'chosen': (self._chosen_variant(mid) if mid else ''),
-                'mergeable': bool(iid and (iid.startswith('d:') or iid in desc_iids)),
+                'mergeable': bool(iid and (iid.startswith('d:') or iid in desc_iids or mid in mercs)),
             }
             co = camp_obj(camp)
             if pack and kind == 'мод':
@@ -3079,6 +3145,7 @@ class Api:
         self._pub_cache_all = None
         self._warm_labels_tries = 0          # каталог/кэш сброшены → разрешить новый прогрев меток
         self._updates = {}
+        self._mercs_pending = None
         self._cat_loading = False
 
     def set_forks(self, forks):
@@ -3688,6 +3755,15 @@ class Api:
         return not (t == 'unit' and m.get('mod') and m.get('mod') != BASE_MOD)
 
     def install_xenomods(self):
+        return self._start_author_install('XenoMods', self._install_xenomods_worker)
+
+    def install_universe_mercs(self, revision):
+        pack = universe_mercs.release(self._catalog_cache)
+        if not pack or pack['revision'] != revision:
+            return {'ok': False, 'error': universe_mercs.INVALID}
+        return self._start_author_install('Universe Mercs', self._install_mercs_worker)
+
+    def _start_author_install(self, name, worker, *args):
         with self._game_launch_lock:
             if self.busy:
                 return {'ok': False, 'error': 'Уже идёт операция.'}
@@ -3699,13 +3775,54 @@ class Api:
             if not exe.is_file():
                 return {'ok': False, 'error': f'Не найден Rangers.exe в {exe.parent}.'}
             if self._game_is_running(exe):
-                return {'ok': False, 'error': 'Закройте игру перед установкой XenoMods.'}
+                return {'ok': False, 'error': f'Закройте игру перед установкой {name}.'}
             self.busy = True
         self._cancel.clear()
         self._begin_op()
-        self._emit('op_begin', {'name': 'Установка XenoMods'})
-        threading.Thread(target=self._install_xenomods_worker, args=(mods_dir,), daemon=True).start()
+        self._emit('op_begin', {'name': f'Установка {name}'})
+        threading.Thread(target=worker, args=(mods_dir, *args), daemon=True).start()
         return {'ok': True}
+
+    def _apply_mercs(self, mods_dir, *, from_search=False):
+        checked = getattr(self, '_mercs_pending', None)
+        self._mercs_pending = None
+        if not (mods_dir.parent / 'Rangers.exe').is_file():
+            raise FileNotFoundError(mods_dir.parent / 'Rangers.exe')
+        if self._game_is_running(mods_dir.parent / 'Rangers.exe'):
+            raise RuntimeError('Закройте игру перед установкой Universe Mercs.')
+        manifest = (checked[1] if not from_search and checked and checked[0] == mods_dir.parent.resolve()
+                    else universe_mercs.latest(self.should_cancel))
+        self.log('Universe Mercs ' + manifest.version + ' · GitHub / Whisky20')
+        backup = universe_mercs.install(manifest, mods_dir, self._progress, self.should_cancel,
+                                        self._game_is_running, self.log)
+        if backup:
+            self.log(f'Universe Mercs · backup: {backup}')
+        for mid in universe_mercs.MODS:
+            self._updates.pop(mid, None)
+            self._descs.pop(mid, None)
+            self._names.pop(mid, None)
+            self._sections.pop(mid, None)
+        for record in self.profile.get('mods', []):
+            if (record.get('id') or record.get('mod') or '').split('@')[0] in universe_mercs.MODS:
+                record['update_available'] = False
+        self._disk_index = None
+
+    def _install_mercs_worker(self, mods_dir):
+        error = False
+        try:
+            self._apply_mercs(mods_dir, from_search=True)
+            status = 'Universe Mercs установлены. Выберите моды для подключения в игре.'
+        except core.OperationCancelled:
+            status = 'Установка Universe Mercs отменена.'
+        except Exception as exc:
+            error = True
+            self.log(f'Universe Mercs: {exc}')
+            status = 'Не удалось установить Universe Mercs. Подробности в журнале.'
+        finally:
+            self.busy = False
+        self.log(status)
+        self._emit('op_end', {'status': status, 'error': error})
+        self._emit('tree_dirty')
 
     def _install_xenomods_worker(self, mods_dir):
         error = False
@@ -3849,10 +3966,13 @@ class Api:
             should_cancel=self.should_cancel, part_cb=self._part_progress,
             byte_cb=self._byte_progress, prune_snap_id='__bulk_merge__',
             chunk_cb=self._chunk_progress, mod_sources=self._pinned_sources(packs),
-            skip_mods=self._camp_skips(entries))
+            skip_mods=self._camp_skips(entries) | universe_mercs.managed(mods_dir))
 
     def _install_one(self, m, mods_dir, tok):
         """Установить ОДНУ запись сборки (camp / unit / desc / zip)."""
+        protected = universe_mercs.managed(mods_dir)
+        if (m.get('mod') or m.get('id') or '').split('@')[0] in protected:
+            raise ValueError('Этим модом управляет Universe Mercs.')
         if m.get('type') == 'camp':
             packs = self._get_packs(tok)
             units = sorted(self._camp_part_packs(m['camp'], packs,
@@ -3883,7 +4003,7 @@ class Api:
                 part_cb=self._part_progress, byte_cb=self._byte_progress,
                 chunk_cb=self._chunk_progress,
                 mod_sources=self._pinned_sources(packs),
-                skip_mods=self._camp_skips([m]))
+                skip_mods=self._camp_skips([m]) | protected)
         elif m.get('type') == 'unit':
             self._pack_ctx = m.get('name', m.get('unit', ''))
             ff, fidx = self._fork_unit_overlay(m['camp'], m['unit'])
@@ -3894,7 +4014,7 @@ class Api:
                 part_cb=self._part_progress, byte_cb=self._byte_progress,
                 chunk_cb=self._chunk_progress, vlog=self.vlog,
                 skip_present=True,             # «починка»: сверка хешей, качаем только отличия
-                fork_files=ff, fork_index=fidx)
+                fork_files=ff, fork_index=fidx, skip_mods=protected)
         elif m.get('type') == 'desc':
             if m.get('url'):               # явный форк одного мода по URL (старое поведение)
                 idx = core.load_chunk_index(repo=self._repo(), token=tok)
@@ -3959,6 +4079,12 @@ class Api:
             try:
                 cat = core.load_catalog('descriptors/catalog.json', repo, tok)
                 plan = core.resolve_set(sels, cat, repo, tok)
+                protected = universe_mercs.managed(self._mods_dir())
+                for mid in list(plan['order']):
+                    if mid.split('@')[0] in protected:
+                        self.log(f'{mid} · Universe Mercs')
+                        plan['order'].remove(mid)
+                        plan['mods'].pop(mid, None)
             except core.OperationCancelled:
                 self.log('Отменено.'); self._finish_set('Отменено'); return
             except Exception as e:
@@ -4344,7 +4470,19 @@ class Api:
         if err:
             return {'ok': False, 'error': err}
         targets, skipped, frozen = [], 0, 0
+        managed = universe_mercs.managed(self._mods_dir())
+        author_selected = False
         for iid in iids:
+            mid = iid[2:] if iid.startswith('d:') else iid.partition('#')[2]
+            if iid[1:].isdigit() and int(iid[1:]) >= len(self.profile['mods']):
+                skipped += 1
+                continue
+            if iid.startswith('p') and iid[1:].isdigit():
+                record = self.profile['mods'][int(iid[1:])]
+                mid = record.get('id') or record.get('mod')
+            if (mid or '').split('@')[0] in managed:
+                author_selected = True
+                continue
             if iid.startswith('d:'):
                 if self._is_frozen(iid[2:]):
                     frozen += 1; continue      # 🔒 «не обновлять» — не трогаем
@@ -4356,6 +4494,11 @@ class Api:
                 targets.append(('profile', i))
             else:
                 skipped += 1
+        if author_selected:
+            if any(self._is_frozen(mid) for mid in managed):
+                frozen += 1
+            else:
+                targets.insert(0, ('mercs', self._mods_dir()))
         if not targets and frozen:
             return {'ok': False, 'error':
                     'Все выбранные моды помечены 🔒 «не обновлять». Снимите пометку '
@@ -4410,7 +4553,20 @@ class Api:
             self._emit('tree_dirty')
             return
         kind, ref = self._merge_queue.pop(0)
-        if kind == 'profile':
+        if kind == 'mercs':
+            try:
+                if ref != self._mods_dir() or not universe_mercs.managed(ref):
+                    raise ValueError(universe_mercs.INVALID)
+                self._apply_mercs(ref)
+                self._merge_applied.setdefault('Universe Mercs', []).append('Universe Mercs')
+            except core.OperationCancelled:
+                self._merge_cancelled = True
+                self._merge_queue.clear()
+            except Exception as exc:
+                self.log(f'Universe Mercs: {exc}')
+                self._merge_failed_add('Universe Mercs')
+            self._merge_next()
+        elif kind == 'profile':
             self._plan_merge_profile(ref)
         else:
             self._plan_merge_disk(ref)
@@ -4794,12 +4950,16 @@ class Api:
             return {'ok': False, 'error': err}
         if iid.startswith('d:'):
             target = ('disk', iid[2:])
-        elif iid[1:].isdigit() and self.profile['mods'][int(iid[1:])].get('type') == 'desc':
+        elif (iid[1:].isdigit() and int(iid[1:]) < len(self.profile['mods'])
+              and self.profile['mods'][int(iid[1:])].get('type') == 'desc'):
             target = ('profile', int(iid[1:]))
         else:
             return {'ok': False, 'error':
                     'План доступен только для модов из каталога/по ссылке или дисковых. '
                     'Паки и сборки обновляются кнопкой «Установить».'}
+        mid = target[1] if target[0] == 'disk' else self.profile['mods'][target[1]].get('id')
+        if (mid or '').split('@')[0] in universe_mercs.managed(self._mods_dir()):
+            return {'ok': False, 'error': 'Этим модом управляет Universe Mercs.'}
         self._previewing = True
         self._cancel.clear()      # предпросмотр вне очереди обновления — не отменён
         threading.Thread(target=self._preview_worker, args=(target,), daemon=True).start()

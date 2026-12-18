@@ -86,6 +86,34 @@ class EnglishUiTest(unittest.TestCase):
         self.page.wait_for_function('language => document.documentElement.lang === language', arg=language)
         self.page.wait_for_function('!document.getElementById("settingsOverlay").classList.contains("hidden")')
 
+    def test_universe_mercs_search_and_confirmation(self):
+        calls = []
+        names = ['ShuMercs', 'ShuMercsHQ', 'RiseOfTheProtectorate', 'ProtNotSoMiniIcons']
+        pack = {'id': 'author:universe_mercs', 'name': 'Universe Mercs',
+                'authorPack': True, 'desc': ', '.join(names), 'revision': 'main'}
+        fixtures.MOCK_DISPATCH['get_all_mods'] = lambda args: {'ok': True, 'mods': [pack]}
+        fixtures.MOCK_DISPATCH['install_universe_mercs'] = lambda args: (
+            calls.append(args) or {'ok': True})
+        self.page.locator('#addBtn').click()
+        self.page.locator('#addModeSeg [data-amode="search"]').click()
+        button = self.page.locator('[data-id="author:universe_mercs"]')
+        for query in ['Universe Mercs', *names]:
+            self.page.locator('#addSearchInp').fill(query.lower())
+            button.wait_for(state='visible', timeout=3000)
+        button.click()
+        self.page.locator('#addOkBtn').click()
+        self.page.locator('#confirmBody').wait_for(state='visible', timeout=3000)
+        body = self.page.locator('#confirmBody').inner_text()
+        for text in [*names, 'ZelDomiks', 'AMod_Invaders', 'Rangers.exe', 'DLL']:
+            self.assertIn(text, body)
+        self.assertEqual(calls, [])
+        self.page.locator('#confirmCancel').click()
+        self.assertEqual(calls, [])
+        self.page.locator('#addOkBtn').click()
+        self.page.locator('#confirmOk').click()
+        self.page.locator('#addOverlay').wait_for(state='hidden', timeout=3000)
+        self.assertEqual(calls, [[pack['revision']]])
+
     def test_switch_persists_and_restores_russian(self):
         self.switch('en')
         self.assertIn('Add mod', self.page.locator('#addBtn').inner_text())
