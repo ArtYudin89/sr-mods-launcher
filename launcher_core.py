@@ -1277,7 +1277,7 @@ def _fileset_version(files):
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
 
 
-def merge_descriptors(descs):
+def merge_descriptors(descs, log=print):
     """Слить дескрипторы ОДНОГО мода из нескольких репо в эффективный (наложение).
     descs — в порядке приоритета, ВЫСШИЙ первым: [форк_верх, ..., форк_низ, основной].
     Идентичность/метаданные (id/source/name/depends/conflicts) берутся из ОСНОВНОГО
@@ -1291,11 +1291,19 @@ def merge_descriptors(descs):
     if len(descs) == 1:
         return descs[0]
     merged = dict(descs[-1])                      # основной — носитель идентичности
+    upstream = {install_route(raw): (track, raw, meta)
+                for track in ('code', 'assets')
+                for raw, meta in (descs[-1].get('files', {}).get(track) or {}).items()}
     files = {'code': {}, 'assets': {}}
     for d in reversed(descs):                     # низший приоритет первым → высший перезапишет
         for kind in ('code', 'assets'):
             for rp, meta in (d.get('files', {}).get(kind) or {}).items():
-                files[kind][rp] = meta
+                if d is not descs[-1] and 'base_sha256' in meta:
+                    track, raw, base = upstream.get(install_route(rp), (kind, rp, None))
+                    if overlay_matches(meta, base, rp, log):
+                        files[track][raw] = meta
+                else:
+                    files[kind][rp] = meta
     merged['files'] = files
     merged['version'] = _fileset_version(files)
     merged['overlaid'] = True
@@ -1336,6 +1344,20 @@ def _mod_roots(relpaths):
         if parts[-1].lower() == 'moduleinfo.txt':
             roots.add('/'.join(parts[:-1]))
     return roots
+
+
+def overlay_matches(meta, base, path, log):
+    """A guarded replacement can only replace its exact upstream version."""
+    if 'base_sha256' not in meta:
+        return True
+    expected = meta['base_sha256']
+    actual = (base or {}).get('sha256')
+    if (isinstance(expected, str) and re.fullmatch('[0-9a-fA-F]{64}', expected)
+            and expected.lower() == str(actual).lower()):
+        return True
+    log(f'⚠ Исправление пропущено: {path}. SHA-256 в паке {actual or "не найден"}, '
+        f'ожидался {expected}. Сохранена версия пака.')
+    return False
 
 
 def overlay_manifest(main_map, fork_files):
@@ -2140,6 +2162,61 @@ def plan_disable(mid, enabled, catalog, mods_dir, name_of=None):
                 changed = True
     removed.discard(mid)
     return {'disable': sorted(removed)}
+
+
+def _installed_patch(files, mods_dir, enabled):
+    """Require all outputs on disk. A downloaded descriptor proves nothing."""
+    root = Path(mods_dir).resolve().parent
+    for item in files:
+        rel = item['file']
+        if '\\' in rel or ':' in rel or '..' in rel.split('/') or rel.startswith('/'):
+            return False
+        path = (root / rel).resolve()
+        if root not in path.parents or not path.is_file():
+            return False
+        if rel.startswith('Mods/') and not any(rel.startswith('Mods/' + m + '/') for m in enabled):
+            return False
+        if file_sha256(path) != item['sha256']:
+            return False
+    return bool(files)
+
+
+def registry_issues(registry, enabled, mods_dir, name_of=None, active_patches=()):
+    """Evaluate optional compatibility rules against this profile and its game."""
+    enabled = {mid.split('@')[0].replace('\\', '/') for mid in enabled}
+    name, _ = _name_token_fns({}, mods_dir, name_of)
+    names = {mid: name(mid) or mid.split('/')[-1] for mid in enabled}
+    def is_active(mod):
+        hint = mod.get('path_hint', '').replace('\\', '/').casefold()
+        return any(n == mod['name'] and (not hint or mid.casefold() == hint)
+                   for mid, n in names.items())
+
+    exe_hash = None
+    issues = []
+    for rule in registry.get('entries', []):
+        kind = rule['kind']
+        if kind not in ('mod_pair', 'mod_set', 'mod_exe'):
+            continue
+        if not all(map(is_active, rule['mods'])):
+            continue
+        patch = rule.get('unless_patch')
+        if patch and (patch in active_patches or _installed_patch(
+                registry.get('patch_files', {}).get(patch, []), mods_dir, enabled)):
+            continue
+        if kind == 'mod_exe':
+            if exe_hash is None:
+                try:
+                    exe_hash = file_sha256(Path(mods_dir).parent / 'Rangers.exe')
+                except OSError:
+                    exe_hash = ''
+            if exe_hash and exe_hash in rule['allowed_exe_sha256']:
+                continue
+        prefix = 'Конфликт' if rule['severity'] == 'fatal' else 'Предупреждение'
+        if kind == 'mod_exe' and not exe_hash:
+            prefix += ' (не удалось прочитать Rangers.exe)'
+        issues.append(dict(id=rule['id'], severity=rule['severity'], reason=rule['reason'],
+                           level='warn', text=prefix + ': ' + rule['reason']))
+    return issues
 
 
 def check_enabled_compat(enabled, disk_mids, catalog, mods_dir, name_of=None):

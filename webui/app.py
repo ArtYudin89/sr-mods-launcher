@@ -439,7 +439,12 @@ class Api:
                 self.log(f'⚠ {repo}: список файлов на сервере раздачи не загрузился ({e})')
         if not descs:
             return None, None
-        return core.merge_descriptors(descs), core.merge_chunk_indexes(indexes)
+        if not d and any('base_sha256' in meta for desc in descs
+                         for track in ('code', 'assets')
+                         for meta in (desc.get('files', {}).get(track) or {}).values()):
+            self.log(f'⚠ Исправление {mod_id} пропущено: нет описания исходного пака.')
+            return None, None
+        return core.merge_descriptors(descs, log=self.log), core.merge_chunk_indexes(indexes)
 
     def _overlay_plan(self, plan):
         """Наложить форки на каждый мод плана набора (resolve_set). Мутирует
@@ -529,6 +534,10 @@ class Api:
                     if ir in done_ir:
                         continue                      # более приоритетный форк уже занял файл
                     hit = main_by_ir.get(ir)
+                    if 'base_sha256' in fmeta:
+                        base = files[hit[0]][hit[1]] if hit else None
+                        if not core.overlay_matches(fmeta, base, fraw, self.log):
+                            continue
                     if hit:                            # перекрываем файл основного (raw основного)
                         hkind, hraw = hit
                         files[hkind][hraw] = fmeta
@@ -572,6 +581,7 @@ class Api:
             return None, None
         merged = {}
         indexes = []
+        upstream = None
         for src in forks:                          # высший приоритет первым
             repo, tok = src['repo'], src['token']
             cm = self._fork_manifest(repo, tok, camp, unit, 'code')
@@ -580,6 +590,20 @@ class Api:
                 continue
             for kind, man in (('code', cm), ('asset', am)):
                 for rp, meta in (man or {}).items():
+                    if 'base_sha256' in meta:
+                        if upstream is None:
+                            originals = {}
+                            for track in ('code', 'assets'):
+                                path = f'mods/{camp}/{unit}/{track}.manifest.json'
+                                try:
+                                    originals.update(core._load_manifest(self._repo(), path, self._token()) or {})
+                                except (OSError, ValueError):
+                                    self.log(f'⚠ Не удалось сверить {path} с исходным паком.')
+                            upstream = {core.install_route(raw): (raw, data)
+                                        for raw, data in core.best_copies(originals).items()}
+                        rp, base = upstream.get(core.install_route(rp), (rp, None))
+                        if not core.overlay_matches(meta, base, rp, self.log):
+                            continue
                     if rp not in merged:           # высший приоритет уже занял путь
                         merged[rp] = (meta['sha256'], kind)
             try:
@@ -5340,6 +5364,40 @@ class Api:
         return {'ok': True, 'removed': removed, 'kept': kept}
 
     # ───────── совместимость (показ) ─────────
+    def _registry_issues(self, enabled):
+        if not enabled:
+            return []
+        path = 'compat/incompatibilities.json'
+        local = ROOT / path
+        registries = []
+        if local.is_file():
+            try:
+                registries.append(json.loads(local.read_bytes()))
+            except (OSError, ValueError):
+                self.log(f'⚠ Не удалось прочитать {local}')
+        for src in self._forks():
+            try:
+                data = core.repo_file_bytes(src['repo'], path, src['token'])
+                registries.append(json.loads(data))
+            except requests.HTTPError as exc:
+                if exc.response is None or exc.response.status_code != 404:
+                    self.log(f'⚠ Не удалось проверить правила совместимости {src["repo"]}')
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError) as exc:
+                self.log(f'⚠ Не удалось прочитать {path} ({type(exc).__name__})')
+        issues = {}
+        for registry in registries:
+            try:
+                rows = core.registry_issues(registry, enabled, self._mods_dir(), self._name_of,
+                                            self.profile.get('active_patches', []))
+            except (KeyError, TypeError, OSError, ValueError, AttributeError) as exc:
+                self.log(f'⚠ Не удалось проверить {path} ({type(exc).__name__})')
+                continue
+            for issue in rows:
+                issues.setdefault(issue['id'], issue)
+        return list(issues.values())
+
     def check_compat(self):
         """Отчёт о совместимости для модалки: список {level, text}. level —
         ok|warn|info. Собирается из структурной проверки паков (check_pack_
@@ -5436,6 +5494,10 @@ class Api:
                               'text': f'Конфликт подключённых в игре: «{a}» и «{b}» несовместимы — оставьте один.'})
         except Exception as e:
             self.log(f'Не удалось проверить, всё ли нужное для этих модов стоит ({e})')
+        try:
+            items.extend(self._registry_issues(enabled))
+        except (KeyError, TypeError, OSError, ValueError, AttributeError) as exc:
+            self.log(f'⚠ Не удалось проверить правила совместимости ({type(exc).__name__})')
         if not items:
             items.append({'level': 'ok', 'text': 'Проблем не найдено.'})
         return {'ok': True, 'items': items, 'base': base_name}
