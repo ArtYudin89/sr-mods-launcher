@@ -2949,6 +2949,340 @@ finally:
     shutil.rmtree(_w29, ignore_errors=True)
 
 # ═══════════════════════════════════════════════
+#  ГРУППА 30: регрессии аудита 2026-12-30 (launcher_core)
+# ═══════════════════════════════════════════════
+print('\n=== ГРУППА 30: регрессии аудита 2026-12-30 ===')
+_w30 = Path(tempfile.mkdtemp(prefix='g30_'))
+try:
+    # T117 — F1230-la-d1-1 (AGY-D1-1): отсутствие блоба base или theirs в plan_update_merge
+    print('\n--- T117: plan_update_merge без блоба base/theirs не даёт ложный automerge ---')
+    _m30 = _w30 / 'Game' / 'Mods'
+    _f30 = _m30 / 'Cat' / 'M' / 'a.txt'
+    _f30.parent.mkdir(parents=True)
+    _f30.write_bytes(b'1\n2\n3\n4\n')
+    _bsha30 = _sha(b'1\n2\n3\n')
+    _tsha30 = _sha(b'1\n2\n3\n5\n')
+    _desc30 = {'id': 'Cat/M', 'version': 'v2',
+               'files': {'code': {'Mods/Cat/M/a.txt': {'sha256': _tsha30}}, 'assets': {}}}
+    _snap30 = {'id': 'Cat/M', 'version': 'v1', 'files': {'Mods/Cat/M/a.txt': _bsha30}}
+    _plan30 = core.plan_update_merge(_desc30, _m30, {'blobs': {}, 'chunks': {}},
+                                     snapshot=_snap30, tmp_dir=_w30 / 't', log=lambda *_: None)
+    check('T117: нет ложного automerge при пустых блобах', 0, _plan30['summary'].get('automerge', 0))
+    check('T117: файл переведён в conflict_text', 'conflict_text', _plan30['actions'][0]['status'])
+    check('T117: выставлен флаг missing_blob', True, _plan30['actions'][0].get('missing_blob'))
+
+    # T118 — F1015-L1-4 (AGY-D1-8): недостающий блоб в apply_update_plan (theirs/both) и install_descriptor
+    print('\n--- T118: недостающий блоб не пишется в снимок (apply_update_plan & install_descriptor) ---')
+    _st_theirs = core.apply_update_plan(_desc30, _plan30, {'Mods/Cat/M/a.txt': 'theirs'},
+                                        _m30, {'blobs': {}, 'chunks': {}}, tmp_dir=_w30 / 't',
+                                        snap_dir=_w30 / 'snaps', log=lambda *_: None)
+    check('T118: conflict->theirs без блоба → skipped=1, written=0',
+          (1, 0), (_st_theirs['skipped'], _st_theirs['written']))
+    check('T118: файл на диске остался нетронутым', b'1\n2\n3\n4\n', _f30.read_bytes())
+    _sn_after_theirs = core.load_install_snapshot(_m30, 'Cat/M', _w30 / 'snaps')
+    check('T118: снимок сохранил старый base sha (не tsha)', _bsha30,
+          _sn_after_theirs['files'].get('Mods/Cat/M/a.txt'))
+
+    _st_both = core.apply_update_plan(_desc30, _plan30, {'Mods/Cat/M/a.txt': 'both'},
+                                      _m30, {'blobs': {}, 'chunks': {}}, tmp_dir=_w30 / 't',
+                                      snap_dir=_w30 / 'snaps', log=lambda *_: None)
+    check('T118: conflict->both без блоба → skipped=1, sidecar=0',
+          (1, 0), (_st_both['skipped'], _st_both['sidecar']))
+    check_false('T118: файл .srnew не создан', (_f30.parent / 'a.txt.srnew').exists())
+
+    _st_inst = core.install_descriptor(_desc30, _m30, {'blobs': {}, 'chunks': {}},
+                                       tmp_dir=_w30 / 't', snap_dir=_w30 / 'snaps_inst',
+                                       log=lambda *_: None)
+    check('T118: install_descriptor учёл missing=1', 1, _st_inst['missing'])
+    _sn_inst = core.load_install_snapshot(_m30, 'Cat/M', _w30 / 'snaps_inst')
+    check_false('T118: install_descriptor не записал missing-файл в снимок',
+                'Mods/Cat/M/a.txt' in (_sn_inst or {}).get('files', {}))
+
+    # T119 — F1230-la-d1-4 (ASTRA-D1-1): детект версии, где автор только удалил файл
+    print('\n--- T119: детект обновлений видит удаление файла (и симметричен с планом) ---')
+    _d30b = _m30 / 'Cat' / 'DelMod'
+    _d30b.mkdir(parents=True)
+    _main_b, _old_b = b'main-keep', b'old-removed'
+    (_d30b / 'Main.dat').write_bytes(_main_b)
+    (_d30b / 'Old.dat').write_bytes(_old_b)
+    _th_del = {'Cat/DelMod/Main.dat': _sha(_main_b)}
+    _bs_del = {'Cat/DelMod/Main.dat': _sha(_main_b), 'Cat/DelMod/Old.dat': _sha(_old_b)}
+    _dk_del = {'Cat/DelMod/Main.dat': _sha(_main_b), 'Cat/DelMod/Old.dat': _sha(_old_b)}
+    check('T119: старый файл на диске → plan_actionable_sha=1', 1,
+          core.plan_actionable_sha(_th_del, _bs_del, _dk_del))
+    _dk_edit = {'Cat/DelMod/Main.dat': _sha(_main_b), 'Cat/DelMod/Old.dat': _sha(b'player-edit')}
+    check('T119: удалённый файл правлен игроком → plan_actionable_sha=1', 1,
+          core.plan_actionable_sha(_th_del, _bs_del, _dk_edit))
+    _dk_gone = {'Cat/DelMod/Main.dat': _sha(_main_b)}
+    check('T119: файла уже нет на диске → plan_actionable_sha=0', 0,
+          core.plan_actionable_sha(_th_del, _bs_del, _dk_gone))
+    # Недоступный блоб из full_theirs не должен восприниматься как удаление
+    check('T119: недоступный блоб в full_theirs не считается удалением', 0,
+          core.plan_actionable_sha({}, _bs_del, _dk_del, full_theirs=_bs_del))
+    # Симметрия с plan_update_merge: без файла на диске нет лишнего deleted_clean
+    (_d30b / 'Old.dat').unlink()
+    _desc_del = {'id': 'Cat/DelMod', 'version': 'v2',
+                 'files': {'code': {'Mods/Cat/DelMod/Main.dat': {'sha256': _sha(_main_b)}}, 'assets': {}}}
+    _snap_del = {'id': 'Cat/DelMod', 'version': 'v1', 'files': {
+        'Mods/Cat/DelMod/Main.dat': _sha(_main_b), 'Mods/Cat/DelMod/Old.dat': _sha(_old_b)}}
+    _pl_gone = core.plan_update_merge(_desc_del, _m30, {'blobs': {}, 'chunks': {}},
+                                      snapshot=_snap_del, tmp_dir=_w30 / 't', log=lambda *_: None)
+    check('T119: plan_update_merge без Old.dat на диске → deleted_clean=0', 0,
+          _pl_gone['summary'].get('deleted_clean', 0))
+
+    # T120 — F1230-la-d1-6 / RL-24: install_zip убирает реально созданный временный zip при сбое и в параллели
+    print('\n--- T120: install_zip удаляет временный архив при сбое, распаковке и параллельных вызовах ---')
+    _z_tmp = _w30 / 'zip_tmp'
+    _z_tmp.mkdir()
+    _dl_paths_120 = []
+    def _fail_after_write(url, tok, dest, *a, **k):
+        _p = Path(dest)
+        _dl_paths_120.append(_p)
+        _p.write_bytes(b'partial-zip-bytes')
+        raise OSError('net fail after write')
+    with patch.object(core, 'resolve_zip', return_value={'download_url': 'https://example.invalid/a.zip'}), \
+         patch.object(core, 'download_url', side_effect=_fail_after_write):
+        _zip_raised = False
+        try:
+            core.install_zip('https://example.invalid/a.zip', _m30, '', tmp_dir=_z_tmp, log=lambda *_: None)
+        except OSError:
+            _zip_raised = True
+    check('T120: install_zip пробросил ошибку скачивания', True, _zip_raised)
+    check('T120: путь временного архива передан в download_url', 1, len(_dl_paths_120))
+    check_false('T120: созданный временный файл удалён', _dl_paths_120[0].exists())
+    check('T120: в _z_tmp не осталось временных файлов', [], list(_z_tmp.iterdir()))
+    # Два параллельных вызова с повреждённым ZIP (ошибка при распаковке) -> разные пути и 0 утечек
+    import threading as _th120
+    _bar120 = _th120.Barrier(2)
+    _par_paths_120 = []
+    _par_lock_120 = _th120.Lock()
+    def _bad_zip_dl(url, tok, dest, *a, **k):
+        _p = Path(dest)
+        _p.write_bytes(b'not-a-valid-zip')
+        with _par_lock_120:
+            _par_paths_120.append(_p)
+        _bar120.wait(timeout=5)
+    _par_errs_120 = []
+    def _run_bad_zip():
+        try:
+            core.install_zip('https://example.invalid/bad.zip', _m30, '', tmp_dir=_z_tmp, log=lambda *_: None)
+        except Exception as _ex:
+            with _par_lock_120:
+                _par_errs_120.append(type(_ex).__name__)
+    with patch.object(core, 'resolve_zip', return_value={'download_url': 'https://example.invalid/bad.zip'}), \
+         patch.object(core, 'download_url', side_effect=_bad_zip_dl):
+        _ts120 = [_th120.Thread(target=_run_bad_zip), _th120.Thread(target=_run_bad_zip)]
+        for _t in _ts120: _t.start()
+        for _t in _ts120: _t.join(timeout=5)
+    check('T120: оба параллельных вызова получили разные временные пути', 2, len(set(_par_paths_120)))
+    check('T120: оба вызова завершились ошибкой распаковки', 2, len(_par_errs_120))
+    check('T120: ни один повреждённый архив не остался на диске', True,
+          all(not p.exists() for p in _par_paths_120) and not list(_z_tmp.iterdir()))
+
+    # T121 — F1230-la-d1-7 / RL-20: коллизии токенов (включая верхний ключ каталога) в plan_enable и check_enabled_compat
+    print('\n--- T121: коллизии токенов в plan_enable и check_enabled_compat ---')
+    _col_mods = _w30 / 'ColMods'
+    for _cmid, _body in (
+        ('CatA/Common', 'Name=Common\n'),
+        ('CatB/Common', 'Name=Common\n'),
+        ('CatC/User', 'Name=User\nDependence=Common\n'),
+        ('CatD/Hater', 'Name=Hater\nConflict=Common\n'),
+        ('CatE/ExactUser', 'Name=ExactUser\nDependence=CatA/Common\n'),
+    ):
+        _p = _col_mods / _cmid
+        _p.mkdir(parents=True)
+        (_p / 'ModuleInfo.txt').write_text(_body, encoding='utf-8')
+    _col_cat = {
+        'Common': {'name': 'Common', 'variants': [{'depends': [], 'conflicts': []}]},
+        'CatA/Common': {'name': 'Common', 'variants': [{'depends': [], 'conflicts': []}]},
+        'CatC/User': {'name': 'User', 'variants': [{'depends': ['Common'], 'conflicts': []}]},
+        'CatE/ExactUser': {'name': 'ExactUser', 'variants': [{'depends': ['CatA/Common'], 'conflicts': []}]},
+    }
+    _pe_col = core.plan_enable('CatC/User', set(), {'CatB/Common', 'CatC/User'}, _col_cat, _col_mods)
+    check('T121: короткое имя при ключе верхнего уровня Common в каталоге всё равно выбирает диск CatB/Common',
+          ['CatB/Common'], _pe_col['add'])
+    _pe_exact = core.plan_enable('CatE/ExactUser', set(), {'CatB/Common', 'CatE/ExactUser'}, _col_cat, _col_mods)
+    check('T121: явный полный путь CatA/Common разрешается в CatA/Common', ['CatA/Common'], _pe_exact['add'])
+    _ec_col = core.check_enabled_compat({'CatA/Common', 'CatB/Common', 'CatD/Hater'},
+                                        {'CatA/Common', 'CatB/Common', 'CatD/Hater'}, {}, _col_mods)
+    check('T121: check_enabled_compat находит конфликты с ОБА коллизирующими модами',
+          [('CatA/Common', 'CatD/Hater'), ('CatB/Common', 'CatD/Hater')],
+          sorted(_ec_col['conflicts']))
+
+    # T122 — F1015-L1-3 / RL-6: устойчивость к битому JSON, различение отсутствия и повреждения снимка
+    print('\n--- T122: устойчивое чтение битого JSON и сохранение правки игрока при битом снимке ---')
+    _sdir30 = _w30 / 'atomic_snaps'
+    _sp30 = core.save_install_snapshot(_m30, 'Cat/Atomic', 'v1', {'a': '1'}, snap_dir=_sdir30)
+    check('T122: после save_install_snapshot нет временных .tmp', [], list(_sdir30.glob('*.tmp')))
+    check('T122: отсутствующий снимок даёт (None, None)', (None, None),
+          core.load_install_snapshot_status(_m30, 'Cat/NoSuchSnap', snap_dir=_sdir30))
+    _sp30.write_text('{truncated', encoding='utf-8')
+    check('T122: битый снимок возвращает None (не падает)', None,
+          core.load_install_snapshot(_m30, 'Cat/Atomic', snap_dir=_sdir30))
+    _sn_st_data, _sn_st_err = core.load_install_snapshot_status(_m30, 'Cat/Atomic', snap_dir=_sdir30)
+    check('T122: load_install_snapshot_status сообщает о повреждении', (None, True),
+          (_sn_st_data, bool(_sn_st_err)))
+    # RL-6: при битом снимке plan_update_merge помечает snapshot_corrupt=True, дефолт = 'mine'
+    _cor_dir = _m30 / 'Cat' / 'Atomic'
+    _cor_dir.mkdir(parents=True, exist_ok=True)
+    (_cor_dir / 'X.dat').write_bytes(b'player-binary-edit')
+    _orig_bin = b'author-binary-orig'
+    _orig_sh = _sha(_orig_bin)
+    _cor_desc = {'id': 'Cat/Atomic', 'version': 'v1',
+                 'files': {'code': {}, 'assets': {'Mods/Cat/Atomic/X.dat': {'sha256': _orig_sh}}}}
+    _cor_plan = core.plan_update_merge(_cor_desc, _m30, {'blobs': {}, 'chunks': {}},
+                                       snap_dir=_sdir30, tmp_dir=_w30 / 't', log=lambda *_: None)
+    check('T122/RL-6: битый снимок выставляет snapshot_corrupt=True', True, _cor_plan.get('snapshot_corrupt'))
+    check('T122/RL-6: default_decision при битом снимке сохраняет файл игрока (mine)', 'mine',
+          core.default_decision('conflict_binary', has_snapshot=False, snapshot_corrupt=True))
+    with patch.object(core, 'fetch_blobs', return_value={_orig_sh: _orig_bin}):
+        _cor_st = core.apply_update_plan(_cor_desc, _cor_plan, {}, _m30, {'blobs': {}, 'chunks': {}},
+                                         snap_dir=_sdir30, tmp_dir=_w30 / 't', log=lambda *_: None)
+    check('T122/RL-6: применение дефолтов при битом снимке НЕ затирает байты игрока',
+          b'player-binary-edit', (_cor_dir / 'X.dat').read_bytes())
+    check('T122/RL-6: файл игрока оставлен (kept=1, written=0)', (1, 0),
+          (_cor_st['kept'], _cor_st['written']))
+    _ip30 = core.save_disk_index(_m30, {'mods': {}}, snap_dir=_sdir30)
+    check('T122: после save_disk_index нет временных .tmp', [], list(_sdir30.glob('*.tmp')))
+    _ip30.write_text('{truncated', encoding='utf-8')
+    check('T122: битый _index.json возвращает None (не падает)', None,
+          core.load_disk_index(_m30, snap_dir=_sdir30))
+
+    # T123 — F1015-L7-6 / RL-17: уникальные временные файлы чанков (без ADS и без коллизии кириллических имён)
+    print('\n--- T123: уникальные временные имена чанков в fetch_blobs и _parallel_fetch_extract ---')
+    import zipfile as _zf30
+    _ctmp30 = _w30 / 'chunk_tmp'
+    _ctmp30.mkdir()
+    _b1_30, _b2_30 = b'payload-alpha', b'payload-beta'
+    _sh1_30, _sh2_30 = _sha(_b1_30), _sha(_b2_30)
+    _idx_col30 = {
+        'blobs': {_sh1_30: {'chunk': '0:часть-а.zip'}, _sh2_30: {'chunk': '1:часть-б.zip'}},
+        'chunks': {
+            '0:часть-а.zip': {'url': 'http://fake/a'},
+            '1:часть-б.zip': {'url': 'http://fake/b'},
+        },
+    }
+    _bar123 = _th120.Barrier(2)
+    _seen_cpaths = []
+    _lock123 = _th120.Lock()
+    def _fake_dl_chunk(url, tok, dest, *a, **k):
+        _p = Path(dest)
+        with _lock123:
+            _seen_cpaths.append(_p)
+        _sh, _bt = (_sh1_30, _b1_30) if url.endswith('/a') else (_sh2_30, _b2_30)
+        with _zf30.ZipFile(_p, 'w') as z:
+            z.writestr(_sh, _bt)
+        _bar123.wait(timeout=5)
+    with patch.object(core, 'download_url', side_effect=_fake_dl_chunk):
+        _got_blobs = core.fetch_blobs(_idx_col30, {_sh1_30, _sh2_30}, '', _ctmp30, log=lambda *_: None)
+    check('T123: два коллидирующих кириллических чанка получили два РАЗНЫХ пути без двоеточия', True,
+          len(set(_seen_cpaths)) == 2 and all(':' not in p.name for p in _seen_cpaths))
+    check('T123: оба блоба успешно извлечены из параллельных чанков', (_b1_30, _b2_30),
+          (_got_blobs.get(_sh1_30), _got_blobs.get(_sh2_30)))
+    check('T123: временные файлы чанков fetch_blobs подчищены', [], list(_ctmp30.iterdir()))
+    # То же для _parallel_fetch_extract (+ очистка при сбое одного потока)
+    _ext_m30 = _w30 / 'ext_mods'
+    _ext_m30.mkdir()
+    _ext_paths = []
+    _bar123b = _th120.Barrier(2)
+    def _res_ext(chunk, cpath, sc, bcb, pcb=None):
+        with _lock123:
+            _ext_paths.append(Path(cpath))
+        _sh, _bt = (_sh1_30, _b1_30) if chunk.endswith('-а.zip') else (_sh2_30, _b2_30)
+        with _zf30.ZipFile(cpath, 'w') as z:
+            z.writestr(_sh, _bt)
+        _bar123b.wait(timeout=5)
+    _need_ext = {
+        'часть-а.zip': {_sh1_30: [('Mods/G/M/a.bin', 'asset')]},
+        'часть-б.zip': {_sh2_30: [('Mods/G/M/b.bin', 'asset')]},
+    }
+    core._parallel_fetch_extract(_need_ext, _ext_m30, _ctmp30, _res_ext, log=lambda *_: None)
+    check('T123/RL-17: _parallel_fetch_extract дал 2 разных пути и извлёк оба файла',
+          (2, _b1_30, _b2_30),
+          (len(set(_ext_paths)), (_ext_m30 / 'G/M/a.bin').read_bytes(), (_ext_m30 / 'G/M/b.bin').read_bytes()))
+    check('T123/RL-17: временные файлы _parallel_fetch_extract подчищены', [], list(_ctmp30.iterdir()))
+    # Негативный контроль: один поток падает — временные файлы всё равно подчищены
+    def _res_fail(chunk, cpath, sc, bcb, pcb=None):
+        if 'б' in chunk:
+            Path(cpath).write_bytes(b'partial')
+            raise OSError('chunk b failed')
+        with _zf30.ZipFile(cpath, 'w') as z:
+            z.writestr(_sh1_30, _b1_30)
+    _ext_failed = False
+    try:
+        core._parallel_fetch_extract(_need_ext, _ext_m30, _ctmp30, _res_fail, log=lambda *_: None)
+    except OSError:
+        _ext_failed = True
+    check('T123/RL-17: сбой одного потока проброшен и временные файлы подчищены',
+          (True, []), (_ext_failed, list(_ctmp30.iterdir())))
+
+    # T124 — RL-18: запрещённый маршрут Inno ({userdocs}) исключён из плана, применения и снимка
+    print('\n--- T124: запрещённый маршрут Inno не попадает в план обновления и на диск ---')
+    _m124 = _w30 / 'InnoMods'
+    _m124.mkdir()
+    _ok_b124, _bad_b124 = b'ok-app', b'bad-userdocs'
+    _ok_sh124, _bad_sh124 = _sha(_ok_b124), _sha(_bad_b124)
+    _desc124 = {
+        'id': 'G/A', 'version': 'v1',
+        'files': {
+            'code': {
+                '{app}/Mods/G/A/Ok.txt': {'sha256': _ok_sh124},
+                '{userdocs}/Mods/G/A/Help.txt': {'sha256': _bad_sh124},
+            },
+            'assets': {},
+        },
+    }
+    _pl124 = core.plan_update_merge(_desc124, _m124, {'blobs': {}, 'chunks': {}},
+                                    snapshot={'id': 'G/A', 'version': 'v0', 'files': {}},
+                                    tmp_dir=_w30 / 't', log=lambda *_: None)
+    check('T124/RL-18: в плане только разрешённый {app}/Mods/G/A/Ok.txt',
+          ['{app}/Mods/G/A/Ok.txt'], [a['relpath'] for a in _pl124['actions']])
+    with patch.object(core, 'fetch_blobs', return_value={_ok_sh124: _ok_b124, _bad_sh124: _bad_b124}):
+        core.apply_update_plan(_desc124, _pl124, {}, _m124, {'blobs': {}, 'chunks': {}},
+                               snap_dir=_w30 / 'snaps124', tmp_dir=_w30 / 't', log=lambda *_: None)
+    check('T124/RL-18: {app} файл записан в Mods/G/A/Ok.txt', _ok_b124, (_m124 / 'G/A/Ok.txt').read_bytes())
+    check_false('T124/RL-18: {userdocs} файл НЕ создан нигде в Mods', (_m124 / '{userdocs}').exists())
+    _sn124 = core.load_install_snapshot(_m124, 'G/A', snap_dir=_w30 / 'snaps124')
+    check('T124/RL-18: снимок содержит только разрешённый путь', ['{app}/Mods/G/A/Ok.txt'],
+          list((_sn124 or {}).get('files', {}).keys()))
+
+    # T125 — RL-11 (core): reconstruct_multi не пишет отсутствующий в индексе файл в снимок __bulk_merge__
+    print('\n--- T125: reconstruct_multi не записывает missing-файл в снимок __bulk_merge__ ---')
+    _m125 = _w30 / 'BulkMissMods'
+    _m125.mkdir()
+    _s125 = _w30 / 'BulkMissSnaps'
+    _b_ok125 = b'present-file'
+    _sh_ok125 = _sha(_b_ok125)
+    _sh_miss125 = _sha(b'missing-moduleinfo')
+    _zip125 = _w30 / 'chunk125.zip'
+    with _zf30.ZipFile(_zip125, 'w') as z:
+        z.writestr(_sh_ok125, _b_ok125)
+    _idx125 = {'blobs': {_sh_ok125: {'chunk': 'c1.zip'}}, 'chunks': {'c1.zip': {'url': 'http://fake/c1.zip'}}}
+    _man125_a = {'Mods/G/M/ModuleInfo.txt': {'sha256': _sh_miss125}, 'Mods/G/M/Ok.dat': {'sha256': _sh_ok125}}
+    def _fake_repo125(repo, path, tok):
+        if path == 'state/asset_index.json':
+            return json.dumps(_idx125).encode()
+        if path.endswith('p1/code.manifest.json'):
+            return json.dumps({'files': _man125_a}).encode()
+        return json.dumps({'files': {}}).encode()
+    def _fake_dl125(url, tok, dest, *a, **k):
+        shutil.copyfile(_zip125, dest)
+    with patch.object(core, 'repo_file_bytes', side_effect=_fake_repo125), \
+         patch.object(core, 'download_url', side_effect=_fake_dl125):
+        _st125 = core.reconstruct_multi(
+            'r/r', [{'camp': 'redux', 'unit': 'p1', 'tier': 'mod'}], _m125, '',
+            tmp_dir=_w30 / 't', prune_snap_id='__bulk_merge__', snap_dir=_s125, log=lambda *_: None)
+    check('T125/RL-11: reconstruct_multi учёл missing=1', 1, _st125['missing'])
+    check_false('T125/RL-11: missing-файл не появился на диске', (_m125 / 'G/M/ModuleInfo.txt').exists())
+    _sn125 = core.load_install_snapshot(_m125, '__bulk_merge__', snap_dir=_s125)
+    check_false('T125/RL-11: missing-файл НЕ записан в снимок __bulk_merge__',
+                'Mods/G/M/ModuleInfo.txt' in (_sn125 or {}).get('files', {}))
+    check('T125/RL-11: фактически установленный файл есть в снимке', _sh_ok125,
+          (_sn125 or {}).get('files', {}).get('Mods/G/M/Ok.dat'))
+finally:
+    shutil.rmtree(_w30, ignore_errors=True)
+
+# ═══════════════════════════════════════════════
 #  Итог
 # ═══════════════════════════════════════════════
 print(f'\n{"="*50}')

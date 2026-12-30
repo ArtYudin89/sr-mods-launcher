@@ -58,6 +58,26 @@ try:
     c.snapshot_path(mods, mid, snap).unlink()
     r2 = c.prune_orphans_by_snapshot(mods, new_desc, snap_dir=snap, log=lambda *a: None)
     check('нет снимка → 0 удалений', r2 == 0)
+
+    # F1015-fixA3-3: смена регистра пути на Windows при том же sha256 не должна сносить живой файл
+    case_mid = 'CaseCat/CaseMod'
+    case_dir = mods / 'CaseCat' / 'CaseMod' / 'DATA' / 'Script'
+    case_dir.mkdir(parents=True)
+    case_bytes = b'same-script-bytes'
+    (case_dir / 'Mod.scr').write_bytes(case_bytes)
+    c.save_install_snapshot(
+        mods, case_mid, 'v1',
+        {'Mods/CaseCat/CaseMod/DATA/Script/Mod.scr': sha(case_bytes)},
+        snap_dir=snap,
+    )
+    case_desc = {
+        'id': case_mid, 'version': 'v2',
+        'files': {'code': {'Mods/CaseCat/CaseMod/data/script/mod.scr': {'sha256': sha(case_bytes)}},
+                  'assets': {}},
+    }
+    r_case = c.prune_orphans_by_snapshot(mods, case_desc, snap_dir=snap, log=lambda *a: None)
+    check('смена регистра пути в новом дескрипторе → 0 удалений', r_case == 0)
+    check('живой файл при смене регистра остался на диске', (case_dir / 'Mod.scr').is_file())
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

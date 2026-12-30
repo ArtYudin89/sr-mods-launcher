@@ -252,3 +252,13 @@ class DirectInstallTest(unittest.TestCase):
         self.assertEqual(self.old.read_bytes(), b'old')
         self.assertFalse((self.old.parent / 'ModuleInfo.txt').exists())
         self.assertFalse((self.root / mercs.LICENSE).exists())
+
+    def test_get_update_order_reports_standalone_mercs(self):
+        # F1219-launcher-prod-1: проверка обновлений разрешена для отдельного Universe Mercs без базы
+        api = self.api()
+        api.profile['base'] = ''
+        self.assertFalse(api.get_update_order()['has_mercs'])
+        self.install()
+        ord_info = api.get_update_order()
+        self.assertEqual(ord_info['base'], '')
+        self.assertTrue(ord_info['has_mercs'])

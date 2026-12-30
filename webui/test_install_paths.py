@@ -40,6 +40,14 @@ for bad in ('C:/Windows/System32/evil.dll', 'C:\\Windows\\System32\\evil.dll',
 check('мод по пути Mods/', ('mods', 'Good/f.txt'), core.install_route('Mods/Good/f.txt'))
 check('мод с Inno-префиксом {app}', ('mods', 'Good/f.txt'),
       core.install_route('{app}/Mods/Good/f.txt'))
+check('мод с Inno-префиксом {APP} в верхнем регистре', ('mods', 'Good/f.txt'),
+      core.install_route('{APP}/Mods/Good/f.txt'))
+check('Inno {userdocs}/Mods/... отбрасывается', (None, None),
+      core.install_route('{userdocs}/Mods/Cat/Mod/a.txt'))
+check('Inno {commondocs}/Mods/... отбрасывается', (None, None),
+      core.install_route('{commondocs}/Mods/Cat/Mod/a.txt'))
+check('Inno {tmp}/Mods/... после _unpacked отбрасывается', (None, None),
+      core.install_route('Setup_unpacked/{tmp}/Mods/Cat/Mod/a.txt'))
 check('мод с обратными слэшами', ('mods', 'Good/f.txt'),
       core.install_route('Mods\\Good\\f.txt'))
 check('вложенный ресурс мода', ('mods', 'Cool/DATA/a.gi'),

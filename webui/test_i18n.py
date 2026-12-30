@@ -39,6 +39,119 @@ class CatalogTest(unittest.TestCase):
                                  Counter(re.findall(r'\{\d+\}', translated)))
                 self.assertEqual(HtmlStructure(original).tags, HtmlStructure(translated).tags)
                 self.assertIsNone(re.search('[А-Яа-яЁё]', translated))
+        for required_key in (
+            'Загрузка каталога…',
+            'Ничего не найдено.',
+            'Завершено с ошибками',
+            'удалено {0} {1}',
+            '⚠ Не удалось прочитать описи части паков ({0}) — часть обновлений может быть не видна.',
+            '⚠ {0}: не удалось получить версию с сервера для авто-слияния — требуется ваше решение',
+            'ОШИБКА сохранения состояния после обновления {0}: {1}',
+            'ОШИБКА сохранения профиля после установки: {0}',
+            'Идёт операция — профиль можно сменить после её окончания.',
+            'Не удалось сохранить настройки: {0}',
+            'Не удалось удалить файл профиля: {0}',
+        ):
+            self.assertIn(required_key, catalog)
+            self.assertTrue(catalog[required_key].strip())
+
+    def test_en_runtime_message_translations_via_node(self):
+        # RL-21 / RL-22: реальные строки журнала и тоста переводятся LauncherI18n.message без русских остатков
+        import shutil
+        import subprocess
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node not available')
+        web_dir = (Path(__file__).parent / 'web').resolve()
+        samples = [
+            '⚠ Не удалось прочитать описи части паков (2) — часть обновлений может быть не видна.',
+            '⚠ G/A/a.txt: не удалось получить версию с сервера для авто-слияния — требуется ваше решение',
+            'ОШИБКА сохранения состояния после обновления G/A: locked',
+            'ОШИБКА сохранения профиля после установки: locked',
+            'удалено 1 файл',
+            'удалено 3 файла',
+            '⚠ G/A: снимок прошлой установки повреждён — ваши правки сохранены по умолчанию, проверьте конфликты.',
+            'Идёт операция — профиль можно сменить после её окончания.',
+        ]
+        script = (
+            "const fs = require('fs'), vm = require('vm'), path = require('path');\n"
+            "const web = process.argv[1];\n"
+            "const samples = JSON.parse(process.argv[2]);\n"
+            "const ctx = { window: {}, document: { documentElement: {} }, NodeFilter: { SHOW_TEXT: 4 } };\n"
+            "vm.createContext(ctx);\n"
+            "vm.runInContext(fs.readFileSync(path.join(web, 'en.js'), 'utf8'), ctx);\n"
+            "vm.runInContext(fs.readFileSync(path.join(web, 'i18n.js'), 'utf8'), ctx);\n"
+            "ctx.window.LauncherI18n.setLanguage('en');\n"
+            "const out = samples.map(s => ctx.window.LauncherI18n.message(s));\n"
+            "process.stdout.write(JSON.stringify(out));\n"
+        )
+        proc = subprocess.run([node, '-e', script, str(web_dir), json.dumps(samples, ensure_ascii=False)],
+                              capture_output=True, text=True, encoding='utf-8', check=True)
+        translated = json.loads(proc.stdout)
+        for src, tr in zip(samples, translated):
+            with self.subTest(src=src):
+                self.assertNotEqual(src, tr)
+                self.assertIsNone(re.search('[А-Яа-яЁё]', tr), f'Untranslated Cyrillic in: {tr}')
+        self.assertEqual(translated[4], 'removed 1 file')
+        self.assertEqual(translated[5], 'removed 3 files')
+
+    def test_js_pick_profile_and_save_settings_failure_handling(self):
+        # RL-16 / RL-25: реальные обработчики pickProfile и saveSettings в app.js
+        import shutil
+        import subprocess
+        node = shutil.which('node')
+        if not node:
+            self.skipTest('node not available')
+        web_dir = (Path(__file__).parent / 'web').resolve()
+        app_js = (web_dir / 'app.js').read_text(encoding='utf-8')
+        # Извлечь функции pickProfile и saveSettings из настоящего app.js и прогнать с заглушками DOM/API
+        script = (
+            "const fs = require('fs'), vm = require('vm'), path = require('path');\n"
+            "const src = fs.readFileSync(path.join(process.argv[1], 'app.js'), 'utf8');\n"
+            "function extractFn(name) {\n"
+            "  const re = new RegExp('async function ' + name + '\\\\([\\\\s\\\\S]*?\\\\n\\\\}');\n"
+            "  const m = re.exec(src); if (!m) throw new Error('missing ' + name); return m[0];\n"
+            "}\n"
+            "const toasts = [], hidden = [], refreshed = [];\n"
+            "const inputs = { setToken: { value: '' }, setGamePath: { value: 'D:/New' }, setRepo: { value: 'new/r' }, setBase: { value: 'redux' } };\n"
+            "const ctx = {\n"
+            "  STATE: { current_profile: 'old', profiles: ['old', 'next'] },\n"
+            "  FORKS: [{ repo: 'f/1', token: '' }],\n"
+            "  selected: new Set(['d:G/A']), activeIid: 'd:G/A', relMid: 'G/A',\n"
+            "  $: id => inputs[id],\n"
+            "  trUI: (s, ...v) => Array.isArray(s) ? s.map((p, i) => p + (i < v.length ? v[i] : '')).join('') : s,\n"
+            "  toast: (msg, kind) => toasts.push([msg, kind]),\n"
+            "  hide: id => hidden.push(id),\n"
+            "  applyState: () => {}, renderRelList: () => {}, renderProfList: () => {},\n"
+            "  refreshTree: () => refreshed.push(1),\n"
+            "  api: () => ({\n"
+            "    switch_profile: async () => ({ current_profile: 'old', ok: false, busy: true, error: 'busy' }),\n"
+            "    save_settings: async () => ({ ok: false, error: 'write failed' }),\n"
+            "  }),\n"
+            "};\n"
+            "vm.createContext(ctx);\n"
+            "vm.runInContext(extractFn('pickProfile') + '\\n' + extractFn('saveSettings'), ctx);\n"
+            "(async () => {\n"
+            "  await ctx.pickProfile('next');\n"
+            "  const afterPick = { cur: ctx.STATE.current_profile, sel: ctx.selected.size, active: ctx.activeIid, toasts: toasts.slice() };\n"
+            "  toasts.length = 0;\n"
+            "  await ctx.saveSettings();\n"
+            "  const afterSave = { hidden: hidden.slice(), toasts: toasts.slice(), refreshed: refreshed.length };\n"
+            "  process.stdout.write(JSON.stringify({ afterPick, afterSave }));\n"
+            "})();\n"
+        )
+        proc = subprocess.run([node, '-e', script, str(web_dir)],
+                              capture_output=True, text=True, encoding='utf-8', check=True)
+        res = json.loads(proc.stdout)
+        # RL-25: при busy=True выделение не сброшено, показан красный тост, профиль остался 'old'
+        self.assertEqual(res['afterPick']['cur'], 'old')
+        self.assertEqual(res['afterPick']['sel'], 1)
+        self.assertEqual(res['afterPick']['active'], 'd:G/A')
+        self.assertEqual(res['afterPick']['toasts'], [['busy', 'err']])
+        # RL-16: при ошибке save_settings форма не закрыта, показан красный тост
+        self.assertEqual(res['afterSave']['hidden'], [])
+        self.assertEqual(res['afterSave']['refreshed'], 0)
+        self.assertEqual(res['afterSave']['toasts'], [['write failed', 'err']])
 
     def test_language_is_saved_and_native_file_filters_follow_it(self):
         api = app.Api.__new__(app.Api)

@@ -61,5 +61,26 @@ check('стабильность: тот же набор → тот же поря
 check('идемпотентность: повторная сортировка не меняет порядок',
       core.order_modcfg(d, out) == out)
 
+# F1230-la-d1-5 (ASTRA-D1-4): ModCFG.txt и ModuleInfo.txt с UTF-8 BOM (utf-8-sig)
+bom_dir = Path(tempfile.mkdtemp(prefix='modcfg_bom_'))
+(bom_dir / 'ModCFG.txt').write_bytes(
+    '\ufeffCurrentMod=Cat\\ModA, Cat\\Кириллица\r\nOther=1\r\n'.encode('utf-8'))
+check('read_modcfg читает первую строку при UTF-8 BOM',
+      core.read_modcfg(bom_dir) == ['Cat/ModA', 'Cat/Кириллица'],
+      str(core.read_modcfg(bom_dir)))
+core.write_modcfg(bom_dir, ['Cat/ModB'])
+raw_bom = (bom_dir / 'ModCFG.txt').read_bytes()
+check('write_modcfg сохраняет UTF-8 BOM', raw_bom.startswith(b'\xef\xbb\xbf'))
+txt_bom = raw_bom.decode('utf-8-sig')
+check('write_modcfg не дублирует CurrentMod при UTF-8 BOM',
+      sum(1 for ln in txt_bom.splitlines() if ln.lower().startswith('currentmod=')) == 1,
+      txt_bom)
+check('write_modcfg сохраняет прочие строки (Other=1)', 'Other=1' in txt_bom.splitlines(), txt_bom)
+check('read_modcfg после перезаписи читает новый список',
+      core.read_modcfg(bom_dir) == ['Cat/ModB'])
+(bom_dir / 'ModuleInfo.txt').write_bytes('\ufeffName=BomMod\r\nPriority=3\r\n'.encode('utf-8'))
+check('read_module_info читает первую строку ModuleInfo.txt с UTF-8 BOM',
+      core.read_module_info(bom_dir / 'ModuleInfo.txt').get('Name') == 'BomMod')
+
 print(f'\n===== ИТОГ: PASS={len(PASS)} FAIL={len(FAIL)} =====')
 sys.exit(1 if FAIL else 0)

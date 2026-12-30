@@ -15,6 +15,7 @@ import ntpath
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
@@ -211,11 +212,13 @@ _TOKEN_HOSTS = {'api.github.com', 'github.com', 'raw.githubusercontent.com',
 
 def _token_for(url, token):
     """Токен — только для https-адресов GitHub; для всех остальных — None."""
-    if not token:
+    if not token or not isinstance(url, str) or '\\' in url:
         return None
     try:
         u = urlsplit(url)
     except ValueError:
+        return None
+    if u.username is not None or u.password is not None or '@' in (u.netloc or ''):
         return None
     return token if u.scheme == 'https' and (u.hostname or '').lower() in _TOKEN_HOSTS \
         else None
@@ -434,11 +437,22 @@ def _parallel_fetch_extract(need, mods_dir, tmp, resolver, log,
     if part_cb:
         part_cb(0, total)
 
+    created_paths = []
+    created_lock = threading.Lock()
+
     def fetch(chunk):
         _check_cancel(should_cancel)
-        cpath = tmp / f'_chunk_{chunk}'
+        fd, tmp_name = tempfile.mkstemp(prefix='_chunk_', suffix='.zip', dir=str(tmp))
+        os.close(fd)
+        cpath = Path(tmp_name)
+        with created_lock:
+            created_paths.append(cpath)
         pcb = (lambda d, t, _c=chunk: chunk_cb(_c, d, t)) if chunk_cb else None
-        resolver(chunk, cpath, should_cancel, byte_cb, pcb)  # ретраи внутри _stream_download
+        try:
+            resolver(chunk, cpath, should_cancel, byte_cb, pcb)  # ретраи внутри _stream_download
+        except BaseException:
+            cpath.unlink(missing_ok=True)
+            raise
         if chunk_cb:
             chunk_cb(chunk, 1, 1)                        # часть скачана целиком
         return chunk, cpath
@@ -451,22 +465,24 @@ def _parallel_fetch_extract(need, mods_dir, tmp, resolver, log,
             _check_cancel(should_cancel)
             chunk, cpath = fut.result()
             shamap = need[chunk]
-            with zipfile.ZipFile(cpath) as z:
-                for sh, targets in shamap.items():
-                    data = z.read(sh)
-                    for relpath, _kind in targets:
-                        where, rel = install_route(relpath)
-                        if where is None:            # мусор инсталлятора — пропустить
-                            continue
-                        base = mods_dir if where == 'mods' else mods_dir.parent
-                        target = base / rel
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(data)
-                        if sha_sink and where == 'mods':   # отпечаток для индекса
-                            sha_sink(rel, target, data)
-                        if written_cb:
-                            written_cb(relpath)
-            cpath.unlink(missing_ok=True)
+            try:
+                with zipfile.ZipFile(cpath) as z:
+                    for sh, targets in shamap.items():
+                        data = z.read(sh)
+                        for relpath, _kind in targets:
+                            where, rel = install_route(relpath)
+                            if where is None:            # мусор инсталлятора — пропустить
+                                continue
+                            base = mods_dir if where == 'mods' else mods_dir.parent
+                            target = base / rel
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            target.write_bytes(data)
+                            if sha_sink and where == 'mods':   # отпечаток для индекса
+                                sha_sink(rel, target, data)
+                            if written_cb:
+                                written_cb(relpath)
+            finally:
+                cpath.unlink(missing_ok=True)
             done += 1
             if part_cb:
                 part_cb(done, total)
@@ -479,8 +495,10 @@ def _parallel_fetch_extract(need, mods_dir, tmp, resolver, log,
         raise
     finally:
         ex.shutdown(wait=True)                        # дождаться/завершить потоки
-        for ch in need:                               # подчистить временные части
-            (tmp / f'_chunk_{ch}').unlink(missing_ok=True)
+        with created_lock:
+            leftovers = list(created_paths)
+        for p in leftovers:                           # подчистить временные части
+            p.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -539,27 +557,24 @@ def install_route(relpath):
     ext = os.path.splitext(base)[1]
     if ext == '.iss' or (ext == '.exe' and base not in ROOT_FILES):
         return (None, None)
-    # 2) контент Mods/ — всё после последнего сегмента 'Mods'
+    # 2) Inno-плейсхолдеры ({app} = папка игры; прочие вроде {userdocs}/{commondocs} —
+    # не в игру). Проверяем ДО поиска сегмента 'Mods', иначе {userdocs}/Mods/... утечёт в Mods.
+    top = parts[0]
+    topl = top.lower()
+    if topl.startswith('{') and topl.endswith('}'):
+        if topl != '{app}':
+            return (None, None)
+        parts = parts[1:]
+        if not parts:
+            return (None, None)
+        top = parts[0]
+        topl = top.lower()
+    # 3) контент Mods/ — всё после последнего сегмента 'Mods'
     low = [p.lower() for p in parts]
     if 'mods' in low:
         i = max(j for j, p in enumerate(low) if p == 'mods')
         rest = parts[i + 1:]
         return ('mods', '/'.join(rest)) if rest else (None, None)
-    # 3) срезать ведущий Inno '{app}' (= игровая папка), затем перепроверить Mods/
-    if parts and parts[0] == '{app}':
-        parts = parts[1:]
-        low = [p.lower() for p in parts]
-        if not parts:
-            return (None, None)
-        if 'mods' in low:
-            i = max(j for j, p in enumerate(low) if p == 'mods')
-            rest = parts[i + 1:]
-            return ('mods', '/'.join(rest)) if rest else (None, None)
-    top = parts[0]
-    topl = top.lower()
-    # 4) прочие Inno-плейсхолдеры ({userdocs},{commondocs},…) — не в игру
-    if topl.startswith('{') and topl.endswith('}'):
-        return (None, None)
     # 5) корневые папки/файлы игры
     if topl in ROOT_DIRS:
         return ('root', '/'.join(parts))
@@ -589,6 +604,14 @@ def install_relpath(relpath):
     return rel if rel is not None else relpath.replace('\\', '/')
 
 
+def _route_key(relpath):
+    """Канонический ключ назначения на диске: (where, rel_lower) или None для отброшенных путей."""
+    where, rel = install_route(relpath)
+    if where is None or rel is None:
+        return None
+    return (where, rel.replace('\\', '/').lower())
+
+
 # ---------------------------------------------------------------------------
 # Generic zip
 # ---------------------------------------------------------------------------
@@ -613,15 +636,21 @@ def resolve_zip(url, token):
 def install_zip(url, mods_dir, token, progress_cb=None, log=print, tmp_dir=None,
                 should_cancel=None):
     info = resolve_zip(url, token)
-    tmp = Path(tmp_dir or mods_dir).parent / '_dl.zip'
-    log('Скачиваю архив мода…')
-    if info.get('asset'):
-        download_asset(info['asset'], token, tmp, progress_cb, should_cancel)
-    else:
-        download_url(info['download_url'], token, tmp, progress_cb, should_cancel)
-    log('Распаковываю архив в папку модов…')
-    _extract_zip_to(tmp, Path(mods_dir))
-    tmp.unlink(missing_ok=True)
+    base_tmp = Path(tmp_dir) if tmp_dir else Path(mods_dir).parent
+    base_tmp.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix='_dl_', suffix='.zip', dir=str(base_tmp))
+    os.close(fd)
+    tmp = Path(tmp_name)
+    try:
+        log('Скачиваю архив мода…')
+        if info.get('asset'):
+            download_asset(info['asset'], token, tmp, progress_cb, should_cancel)
+        else:
+            download_url(info['download_url'], token, tmp, progress_cb, should_cancel)
+        log('Распаковываю архив в папку модов…')
+        _extract_zip_to(tmp, Path(mods_dir))
+    finally:
+        tmp.unlink(missing_ok=True)
     return info.get('updated')
 
 
@@ -746,11 +775,14 @@ def mod_keyer(relpaths):
 
 
 def _load_manifest(repo, path, token):
-    """Манифест {files:{relpath:{sha256,size}}} из репо; {} если файла нет."""
+    """Манифест {files:{relpath:{sha256,size}}} из репо; {} если файла нет (404)."""
     try:
         return json.loads(repo_file_bytes(repo, path, token)).get('files', {})
-    except requests.HTTPError:
-        return {}
+    except requests.HTTPError as e:
+        resp = getattr(e, 'response', None)
+        if (resp is not None and resp.status_code == 404) or (resp is None and '404' in str(e)):
+            return {}
+        raise
 
 
 def list_unit_mods(repo, camp, unit, token):
@@ -1036,9 +1068,11 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
             umap = keep
         ff = u.get('fork_files')
         forked = set()
+        forked_rkeys = set()
         if ff:
             umap = overlay_manifest(umap, ff)
             forked = set(ff)
+            forked_rkeys = {rk for rk in (_route_key(frp) for frp in ff) if rk is not None}
             if u.get('fork_index'):
                 fork_indexes.append(u['fork_index'])
         # две копии одного места на диске внутри пака — по copy_rank (как дескриптор
@@ -1049,11 +1083,12 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
             if where is None:
                 continue                       # мусор инсталлятора — никуда не пишется
             key = (where, rel.lower())
-            fork = relpath in forked
+            fork = (relpath in forked) or (key in forked_rkeys)
             mt = None if fork else umtime.get(relpath)
             cur = mine.get(key)
             if cur is None or (copy_rank(relpath, float('inf') if fork else mt)
-                               > copy_rank(cur[0], float('inf') if cur[0] in forked
+                               > copy_rank(cur[0], float('inf')
+                                           if (cur[0] in forked or key in forked_rkeys)
                                            else cur[3])):
                 mine[key] = (relpath, sh, kind, mt)
         fix = is_fix_tier(u.get('tier'))
@@ -1088,6 +1123,7 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
 
     need = {}           # chunk -> {sha: [(relpath, kind), ...]}
     per_mod = {}        # mod_key -> [сборка, файлов всего, файлов к скачиванию]
+    missing_rps = []
     for info in eff.values():
         _check_cancel(should_cancel)
         sh, kind, relpath = info['sha'], info['kind'], info['relpath']
@@ -1103,6 +1139,7 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
         b = index['blobs'].get(sh)
         if not b:
             stats['missing'] += 1
+            missing_rps.append(relpath)
             continue
         row[2] += 1
         need.setdefault(b['chunk'], {}).setdefault(sh, []).append((relpath, kind))
@@ -1160,16 +1197,24 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
         for info in eff.values():
             sub = 'code' if info['kind'] == 'code' else 'assets'
             pseudo['files'][sub][info['relpath']] = {'sha256': info['sha']}
+        old = load_install_snapshot(mods_dir, prune_snap_id, snap_dir) or {}
         if skip:
             # мод, убранный из сборки, выпал из eff — для прунинга он «сирота» и его файлы
             # были бы стёрты с диска. Возвращаем их из прошлого снимка: «убрать из профиля»
             # значит «не ставить», а не «удалить установленное».
-            old = load_install_snapshot(mods_dir, prune_snap_id, snap_dir) or {}
             for rp, sha in (old.get('files') or {}).items():
                 if mod_of(rp) in skip:
                     pseudo['files']['code'].setdefault(rp, {'sha256': sha})
+        overrides = None
+        if missing_rps:
+            old_by_place = {}
+            for orp, osha in (old.get('files') or {}).items():
+                rk = _route_key(orp)
+                if rk is not None:
+                    old_by_place.setdefault(rk, osha)
+            overrides = {rp: old_by_place.get(_route_key(rp)) for rp in missing_rps}
         prune_orphans_by_snapshot(mods_dir, pseudo, snap_dir, log)
-        save_snapshot_from_desc(mods_dir, pseudo, snap_dir)
+        save_snapshot_from_desc(mods_dir, pseudo, snap_dir, overrides=overrides)
     log(f'Готово: скачано файлов — {dl}.' if dl
         else 'Готово: всё уже стояло как надо, качать ничего не пришлось.')
     vlog(f'Папка модов: {mods_dir}')
@@ -1291,19 +1336,52 @@ def merge_descriptors(descs, log=print):
     if len(descs) == 1:
         return descs[0]
     merged = dict(descs[-1])                      # основной — носитель идентичности
-    upstream = {install_route(raw): (track, raw, meta)
-                for track in ('code', 'assets')
-                for raw, meta in (descs[-1].get('files', {}).get(track) or {}).items()}
+    upstream = {}
+    for track in ('code', 'assets'):
+        for raw, meta in (descs[-1].get('files', {}).get(track) or {}).items():
+            rk = _route_key(raw)
+            if rk is None:
+                continue
+            cur = upstream.get(rk)
+            if cur is None or (copy_rank(raw, (meta or {}).get('mtime'))
+                               > copy_rank(cur[1], (cur[2] or {}).get('mtime'))):
+                upstream[rk] = (track, raw, meta)
     files = {'code': {}, 'assets': {}}
-    for d in reversed(descs):                     # низший приоритет первым → высший перезапишет
+    placed = {}                                   # _route_key -> [(kind, raw)]
+    for kind in ('code', 'assets'):
+        for rp, meta in (descs[-1].get('files', {}).get(kind) or {}).items():
+            files[kind][rp] = meta
+            rk = _route_key(rp)
+            if rk is not None:
+                placed.setdefault(rk, []).append((kind, rp))
+    for d in reversed(descs[:-1]):                # низший приоритет форка первым → высший перезапишет
         for kind in ('code', 'assets'):
             for rp, meta in (d.get('files', {}).get(kind) or {}).items():
-                if d is not descs[-1] and 'base_sha256' in meta:
-                    track, raw, base = upstream.get(install_route(rp), (kind, rp, None))
+                rk = _route_key(rp)
+                if rk is None:
+                    continue
+                if 'base_sha256' in meta:
+                    hit_up = upstream.get(rk)
+                    if not hit_up:
+                        overlay_matches(meta, None, rp, log)
+                        continue
+                    track, raw, base = hit_up
                     if overlay_matches(meta, base, rp, log):
+                        for ekind, eraw in placed.get(rk, ()):
+                            files[ekind].pop(eraw, None)
                         files[track][raw] = meta
+                        placed[rk] = [(track, raw)]
                 else:
-                    files[kind][rp] = meta
+                    existing = placed.get(rk)
+                    if existing:
+                        track, raw = existing[0]
+                        for ekind, eraw in existing:
+                            files[ekind].pop(eraw, None)
+                        files[track][raw] = meta
+                        placed[rk] = [(track, raw)]
+                    else:
+                        files[kind][rp] = meta
+                        placed[rk] = [(kind, rp)]
     merged['files'] = files
     merged['version'] = _fileset_version(files)
     merged['overlaid'] = True
@@ -1337,12 +1415,17 @@ def merge_chunk_indexes(indexes):
 
 
 def _mod_roots(relpaths):
-    """Корни модов пака = папки, содержащие ModuleInfo.txt (по путям манифеста)."""
+    """Корни модов пака = папки, содержащие ModuleInfo.txt (по нормализованным путям в нижнем регистре)."""
     roots = set()
     for rp in relpaths:
+        where, rel = install_route(rp)
+        if where == 'mods' and rel:
+            parts = rel.replace('\\', '/').split('/')
+            if parts[-1].lower() == 'moduleinfo.txt' and len(parts) > 1:
+                roots.add('/'.join(parts[:-1]).lower())
         parts = rp.replace('\\', '/').split('/')
-        if parts[-1].lower() == 'moduleinfo.txt':
-            roots.add('/'.join(parts[:-1]))
+        if parts[-1].lower() == 'moduleinfo.txt' and len(parts) > 1:
+            roots.add('/'.join(parts[:-1]).lower())
     return roots
 
 
@@ -1364,20 +1447,38 @@ def overlay_manifest(main_map, fork_files):
     """Наложить файлы форков на манифест пака (для bulk-установки лагеря/пака).
     main_map / fork_files: {relpath: (sha256, kind)}. fork_files уже слиты по
     приоритету (высший выиграл). Правило:
-      * путь есть в основном  -> ПЕРЕОПРЕДЕЛИТЬ файлом форка;
+      * путь есть в основном (по каноническому маршруту на диске) -> ПЕРЕОПРЕДЕЛИТЬ
+        файлом форка с сохранением ключа основного файла;
       * пути нет, но он внутри мода, ПРИСУТСТВУЮЩЕГО в этом паке (под папкой с
-        ModuleInfo.txt) -> ДОБАВИТЬ (объединение в рамках мода);
+        ModuleInfo.txt, без учёта регистра) -> ДОБАВИТЬ (объединение в рамках мода);
       * иначе (мод не из этого пака) -> игнорировать (форк не добавляет новые моды).
     Возвращает эффективный {relpath: (sha256, kind)}."""
     eff = dict(main_map)
     roots = _mod_roots(main_map)
+    main_by_rkey = {}
+    for mrp in main_map:
+        rk = _route_key(mrp)
+        if rk is not None:
+            main_by_rkey.setdefault(rk, []).append(mrp)
+    added_by_rkey = {}
     for rp, val in fork_files.items():
-        if rp in main_map:
-            eff[rp] = val                        # переопределение
+        rk = _route_key(rp)
+        if rk is None:
+            continue
+        if rk in main_by_rkey:
+            keep = main_by_rkey[rk][0]
+            for extra in main_by_rkey[rk][1:]:
+                eff.pop(extra, None)
+            eff[keep] = val                      # переопределение с сохранением ключа основного
+        elif rk in added_by_rkey:
+            eff[added_by_rkey[rk]] = val
         else:
-            nrp = rp.replace('\\', '/')
-            if any(nrp.startswith(r + '/') for r in roots):
+            nrp_low = rp.replace('\\', '/').lower()
+            rel_low = rk[1] if rk[0] == 'mods' else ''
+            if any((rel_low and rel_low.startswith(r + '/')) or nrp_low.startswith(r + '/')
+                   for r in roots):
                 eff[rp] = val                    # добавление к моду этого пака
+                added_by_rkey[rk] = rp
     return eff
 
 
@@ -1441,13 +1542,15 @@ def published_meta(code_man, asset_man, fork_files=None):
             mtimes[rp] = meta.get('mtime')
     eff = overlay_manifest(main_map, fork_files) if fork_files else main_map
     forked = set(fork_files or ())
+    forked_rkeys = {rk for rk in (_route_key(frp) for frp in forked) if rk is not None}
     best = {}           # install_rel.lower() -> (install_rel, sha, mtime, ранг копии)
     for rp, (sha, _kind) in eff.items():
         where, rel = install_route(rp)
         if where != 'mods':
             continue
         rel = rel.replace('\\', '/')
-        fork = rp in forked
+        rk = (where, rel.lower())
+        fork = (rp in forked) or (rk in forked_rkeys)
         mtime = None if fork else mtimes.get(rp)
         rank = copy_rank(rp, float('inf') if fork else mtime)
         cur = best.get(rel.lower())
@@ -1492,13 +1595,19 @@ def overlay_fix_layers(desc, layers, owners=None):
     owners = dict(owners or {})
     place = {}                                  # место на диске (lower) -> [(kind, relpath)]
     for kind in ('code', 'assets'):
-        for rp in files[kind]:
-            place.setdefault(install_relpath(rp).lower(), []).append((kind, rp))
+        for rp in list(files[kind]):
+            where, rel = install_route(rp)
+            if where is None or rel is None:
+                continue
+            place.setdefault(rel.replace('\\', '/').lower(), []).append((kind, rp))
             owners.setdefault(rp, src)
     changed = 0
     for fsrc, parent, fmap in layers:
         for rp, meta in fmap.items():
-            low = install_relpath(rp).lower()
+            where, rel = install_route(rp)
+            if where is None or rel is None:
+                continue
+            low = rel.replace('\\', '/').lower()
             nm = {'sha256': meta['sha256'], 'size': meta.get('size')}
             if meta.get('mtime') is not None:
                 nm['mtime'] = meta['mtime']
@@ -1531,12 +1640,15 @@ def overlay_fix_layers(desc, layers, owners=None):
     return out, owners
 
 
-def plan_actionable_sha(theirs, base, disk, force_rels=None):
+def plan_actionable_sha(theirs, base, disk, force_rels=None, full_theirs=None,
+                        allow_deletions=True):
     """Сколько файлов реально требуют обновления — та же классификация, что в
     plan_update_merge, но ТОЛЬКО по sha (без скачивания), для детекта обновлений.
-    theirs/base/disk: {install_rel: sha}. Считаются add/update/конфликт; player_only
-    (мод не менял, правил игрок) и unchanged — НЕ считаются. Без снимка (base пуст)
-    ЛЮБОЕ отличие = обновление.
+    theirs/base/disk: {install_rel: sha}. Считаются add/update/удаление/конфликт;
+    player_only (мод не менял, правил игрок) и unchanged — НЕ считаются. Без снимка
+    (base пуст) ЛЮБОЕ отличие = обновление. full_theirs — полный состав новой версии
+    до фильтрации по доступным блобам (чтобы временно недоступный блоб не считался
+    удалением файла автором).
 
     Раньше тут была «косметика» (Lang.dat/CacheData.dat/Main.dat←.txt подавлялись без
     снимка) на посылке, будто игра пересобирает .dat из .txt и байтовый дрейф не в счёт.
@@ -1549,7 +1661,9 @@ def plan_actionable_sha(theirs, base, disk, force_rels=None):
     force_rels = force_rels or set()
     base_ci = {k.replace('\\', '/').lower(): v for k, v in (base or {}).items()}
     disk_ci = {k.replace('\\', '/').lower(): v for k, v in (disk or {}).items()}
-    for rel, tsha in theirs.items():
+    full_src = theirs if full_theirs is None else full_theirs
+    theirs_ci = {k.replace('\\', '/').lower() for k in (full_src or {})}
+    for rel, tsha in (theirs or {}).items():
         rk = rel.replace('\\', '/').lower()
         bsha = base_ci.get(rk)
         msha = disk_ci.get(rk)
@@ -1565,6 +1679,13 @@ def plan_actionable_sha(theirs, base, disk, force_rels=None):
             pass                         # player_only: мод не менял → не обновление
         else:
             n += 1                       # both changed → конфликт
+    # Удаления: файл был в снимке, всё ещё лежит на диске, но отсутствует в новой версии
+    # (deleted_clean или conflict_deleted — оба требуют действия). При неполных описях
+    # (allow_deletions=False) удаления из отсутствия данных НЕ выводим.
+    if allow_deletions:
+        for rk in base_ci:
+            if rk not in theirs_ci and disk_ci.get(rk) is not None:
+                n += 1
     return n
 
 
@@ -1684,6 +1805,7 @@ def resolve_set(selections, catalog, repo=None, token=None):
     requested = set()
     added_deps = []
     missing_deps = []
+    missing_requested = []
     queue = [(sel if isinstance(sel, dict) else {'id': sel}, False) for sel in selections]
 
     while queue:
@@ -1695,6 +1817,8 @@ def resolve_set(selections, catalog, repo=None, token=None):
             ids = _resolve_ref_ids(catalog, leaf_index, ref)
             if not ids:
                 missing_deps.append(ref)
+                if not is_dep:
+                    missing_requested.append(ref)
                 continue
             # зависимость наследует метку (лагерь) требующего мода: среди кандидатов
             # выбираем вариант того же лагеря, если он есть (#2.2)
@@ -1745,14 +1869,21 @@ def resolve_set(selections, catalog, repo=None, token=None):
     order = sorted(mods)
     return {'mods': mods, 'order': order, 'requested': requested,
             'added_deps': sorted(set(added_deps) - requested),
-            'missing_deps': sorted(set(missing_deps)), 'conflicts': conflicts}
+            'missing_deps': sorted(set(missing_deps)),
+            'missing_requested': sorted(set(missing_requested)),
+            'conflicts': conflicts}
 
 
-def load_packs(ref='state/packs.json', repo=None, token=None):
+def load_packs(ref='state/packs.json', repo=None, token=None, strict=False):
     """Загрузить packs.json (тиры юнитов: base/fix/mod/assets + fix_parent)."""
     try:
-        return (_fetch_json(ref, repo, token) or {}).get('packs', {})
+        data = _fetch_json(ref, repo, token)
+        if strict and (not isinstance(data, dict) or not isinstance(data.get('packs'), dict)):
+            raise RuntimeError(f'некорректный {ref}')
+        return (data or {}).get('packs', {})
     except Exception:
+        if strict:
+            raise
         return {}
 
 
@@ -1872,7 +2003,7 @@ def read_module_info(modinfo_path):
             txt = b.decode('utf-16', 'replace')
         else:
             try:
-                txt = b.decode('utf-8')
+                txt = b.decode('utf-8-sig')
             except UnicodeDecodeError:
                 txt = b.decode('cp1251', 'replace')
         for line in txt.splitlines():
@@ -2061,9 +2192,10 @@ def plan_enable(mid, enabled, disk_mids, catalog, mods_dir, name_of=None):
     disk_mids = set(disk_mids)
     _name, _tokens = _name_token_fns(catalog, mods_dir, name_of)
 
-    # токен (имя папки ИЛИ Name) -> mid; каталог в приоритете для резолва зависимостей
+    # токен (имя папки ИЛИ Name) -> mid; при коллизии короткого имени предпочитаем
+    # уже установленный на диске мод (disk_mids), а затем каталог.
     token_to_mid = {}
-    for m in list(catalog.keys()) + list(disk_mids):
+    for m in sorted(disk_mids) + list(catalog.keys()):
         for t in _tokens(m):
             token_to_mid.setdefault(t, m)
     avail_tokens = set(token_to_mid)          # можно подключить (каталог ∪ диск)
@@ -2072,7 +2204,16 @@ def plan_enable(mid, enabled, disk_mids, catalog, mods_dir, name_of=None):
         present_tokens |= _tokens(m)
 
     def _resolve(ref):
-        return token_to_mid.get(ref) or token_to_mid.get(ref.split('/')[-1])
+        if ref in disk_mids:
+            return ref
+        if '/' in ref and ref in catalog:
+            return ref
+        hit = token_to_mid.get(ref) or token_to_mid.get(ref.split('/')[-1])
+        if hit:
+            return hit
+        if ref in catalog:
+            return ref
+        return None
 
     add, missing, seen, add_tokens = [], [], set(), set()
     queue = [mid]
@@ -2167,6 +2308,7 @@ def plan_disable(mid, enabled, catalog, mods_dir, name_of=None):
 def _installed_patch(files, mods_dir, enabled):
     """Require all outputs on disk. A downloaded descriptor proves nothing."""
     root = Path(mods_dir).resolve().parent
+    enabled_ci = {m.replace('\\', '/').strip('/').casefold() for m in enabled}
     for item in files:
         rel = item['file']
         if '\\' in rel or ':' in rel or '..' in rel.split('/') or rel.startswith('/'):
@@ -2174,17 +2316,19 @@ def _installed_patch(files, mods_dir, enabled):
         path = (root / rel).resolve()
         if root not in path.parents or not path.is_file():
             return False
-        if rel.startswith('Mods/') and not any(rel.startswith('Mods/' + m + '/') for m in enabled):
+        rel_ci = rel.casefold()
+        if rel_ci.startswith('mods/') and not any(
+                rel_ci.startswith('mods/' + m + '/') for m in enabled_ci):
             return False
-        if file_sha256(path) != item['sha256']:
+        if file_sha256(path).lower() != str(item['sha256']).lower():
             return False
     return bool(files)
 
 
-def registry_issues(registry, enabled, mods_dir, name_of=None, active_patches=()):
+def registry_issues(registry, enabled, mods_dir, name_of=None, active_patches=(), catalog=None):
     """Evaluate optional compatibility rules against this profile and its game."""
     enabled = {mid.split('@')[0].replace('\\', '/') for mid in enabled}
-    name, _ = _name_token_fns({}, mods_dir, name_of)
+    name, _ = _name_token_fns(catalog or {}, mods_dir, name_of)
     names = {mid: name(mid) or mid.split('/')[-1] for mid in enabled}
     def is_active(mod):
         hint = mod.get('path_hint', '').replace('\\', '/').casefold()
@@ -2209,7 +2353,8 @@ def registry_issues(registry, enabled, mods_dir, name_of=None, active_patches=()
                     exe_hash = file_sha256(Path(mods_dir).parent / 'Rangers.exe')
                 except OSError:
                     exe_hash = ''
-            if exe_hash and exe_hash in rule['allowed_exe_sha256']:
+            allowed_exe = {str(h).lower() for h in rule['allowed_exe_sha256']}
+            if exe_hash and exe_hash.lower() in allowed_exe:
                 continue
         prefix = 'Конфликт' if rule['severity'] == 'fatal' else 'Предупреждение'
         if kind == 'mod_exe' and not exe_hash:
@@ -2234,11 +2379,11 @@ def check_enabled_compat(enabled, disk_mids, catalog, mods_dir, name_of=None):
     _name, _tokens = _name_token_fns(catalog, mods_dir, name_of)
 
     present_tokens = set()                     # токены того, что в сборке
-    tok_to_enabled = {}                        # токен -> включённый mid (для пар)
+    tok_to_enabled = {}                        # токен -> set(включённых mid) (для пар)
     for m in enabled:
         for t in _tokens(m):
             present_tokens.add(t)
-            tok_to_enabled.setdefault(t, m)
+            tok_to_enabled.setdefault(t, set()).add(m)
     avail_tokens = set()                        # что вообще можно подключить
     for m in list(catalog.keys()) + list(disk_mids):
         avail_tokens |= _tokens(m)
@@ -2251,12 +2396,13 @@ def check_enabled_compat(enabled, disk_mids, catalog, mods_dir, name_of=None):
                 dep_issues.append({'mod': m, 'name': _name(m) or m.split('/')[-1],
                                    'dep': d, 'available': _ref_in(d, avail_tokens)})
         for c in confs:
-            other = tok_to_enabled.get(c) or tok_to_enabled.get(c.split('/')[-1])
-            if other and other != m:
-                pair = tuple(sorted((m, other)))
-                if pair not in seen:
-                    seen.add(pair)
-                    conflicts.append(pair)
+            others = set(tok_to_enabled.get(c) or ()) | set(tok_to_enabled.get(c.split('/')[-1]) or ())
+            for other in sorted(others):
+                if other != m:
+                    pair = tuple(sorted((m, other)))
+                    if pair not in seen:
+                        seen.add(pair)
+                        conflicts.append(pair)
     return {'dep_issues': dep_issues, 'conflicts': conflicts}
 
 
@@ -2305,6 +2451,8 @@ def write_modcfg(mods_dir, mod_ids):
         b = open(p, 'rb').read()
         if b[:2] in (b'\xff\xfe', b'\xfe\xff'):
             enc, txt = 'utf-16', b.decode('utf-16', 'replace')
+        elif b[:3] == b'\xef\xbb\xbf':
+            enc, txt = 'utf-8-sig', b.decode('utf-8-sig', 'replace')
         else:
             try:
                 txt = b.decode('utf-8')
@@ -2319,9 +2467,7 @@ def write_modcfg(mods_dir, mod_ids):
                 lines.append(ln)
     if not replaced:
         lines.append(line)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, 'w', encoding=enc, newline='') as f:
-        f.write('\r\n'.join(lines) + '\r\n')
+    _atomic_write_text(p, '\r\n'.join(lines) + '\r\n', encoding=enc, newline='')
     return p
 
 
@@ -2425,12 +2571,16 @@ def install_descriptor(desc, mods_dir, index, token=None, progress_cb=None,
     stats = {'id': desc.get('id'), 'code_files': 0, 'asset_files': 0,
              'chunks': [], 'missing': 0}
     need = {}    # chunk -> {sha256: [(relpath, kind)]}
+    missing_rps = []
     for kind in ('code', 'assets'):
         for relpath, meta in files.get(kind, {}).items():
+            if install_route(relpath)[0] is None:
+                continue
             sh = meta['sha256']
             b = index['blobs'].get(sh)
             if not b:
                 stats['missing'] += 1
+                missing_rps.append(relpath)
                 continue
             need.setdefault(b['chunk'], {}).setdefault(sh, []).append((relpath, kind))
     stats['chunks'] = list(need.keys())
@@ -2455,11 +2605,19 @@ def install_descriptor(desc, mods_dir, index, token=None, progress_cb=None,
     _parallel_fetch_extract(need, mods_dir, tmp, resolve, log,
                             should_cancel=should_cancel, part_cb=part_cb, byte_cb=byte_cb,
                             sha_sink=sha_sink, chunk_cb=chunk_cb)
+    old_snap = load_install_snapshot(mods_dir, desc.get('id'), snap_dir) if missing_rps else None
+    old_by_place = {}
+    if old_snap:
+        for orp, osha in (old_snap.get('files') or {}).items():
+            old_by_place.setdefault(install_relpath(orp).replace('\\', '/').lower(), osha)
     # убрать файлы-сироты прошлого варианта/версии этого мода (по прошлому снимку),
     # ДО сохранения нового снимка — иначе на диске остаются лишние файлы (п.10)
     prune_orphans_by_snapshot(mods_dir, desc, snap_dir, log)
-    # снимок установки -> база для будущего 3-way merge при обновлении (Фаза 4)
-    save_snapshot_from_desc(mods_dir, desc, snap_dir)
+    # снимок установки -> база для будущего 3-way merge при обновлении (Фаза 4).
+    # Файлы, чей блоб отсутствовал в индексе, не записываем как установленные новой версией.
+    overrides = ({rp: old_by_place.get(install_relpath(rp).replace('\\', '/').lower())
+                  for rp in missing_rps} if missing_rps else None)
+    save_snapshot_from_desc(mods_dir, desc, snap_dir, overrides=overrides)
     log(f'✔ Мод установлен: {desc.get("id")}')
     return stats
 
@@ -2555,21 +2713,58 @@ def desc_files_flat(desc):
     return out
 
 
-def save_install_snapshot(mods_dir, mod_id, version, files, source=None, snap_dir=None):
-    """Сохранить снимок установки (relpath->sha256) для будущего 3-way."""
-    p = snapshot_path(mods_dir, mod_id, snap_dir)
+def _atomic_write_text(path, text, encoding='utf-8', newline=None):
+    """Атомарная запись текстового файла: временный файл в той же папке + os.replace."""
+    p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(
-        {'id': mod_id, 'source': source, 'version': version, 'files': files},
-        ensure_ascii=False, indent=2), encoding='utf-8')
+    fd, tmp_name = tempfile.mkstemp(prefix=p.name + '.', suffix='.tmp', dir=str(p.parent))
+    try:
+        with os.fdopen(fd, 'w', encoding=encoding, newline=newline) as f:
+            f.write(text)
+            f.flush()
+        os.replace(tmp_name, p)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return p
 
 
-def load_install_snapshot(mods_dir, mod_id, snap_dir=None):
+def save_install_snapshot(mods_dir, mod_id, version, files, source=None, snap_dir=None):
+    """Сохранить снимок установки (relpath->sha256) для будущего 3-way."""
     p = snapshot_path(mods_dir, mod_id, snap_dir)
-    if p.exists():
-        return json.loads(p.read_text(encoding='utf-8'))
-    return None
+    _atomic_write_text(
+        p,
+        json.dumps({'id': mod_id, 'source': source, 'version': version, 'files': files},
+                   ensure_ascii=False, indent=2),
+        encoding='utf-8',
+    )
+    return p
+
+
+def load_install_snapshot_status(mods_dir, mod_id, snap_dir=None):
+    """Загрузить снимок установки с различением отсутствия и повреждения.
+    Возвращает (dict|None, error_str|None):
+      * файла нет -> (None, None)
+      * файл повреждён или не читается -> (None, причина)
+      * исправный словарь -> (data, None)"""
+    p = snapshot_path(mods_dir, mod_id, snap_dir)
+    if not p.exists():
+        return None, None
+    try:
+        data = json.loads(p.read_text(encoding='utf-8'))
+        if not isinstance(data, dict):
+            return None, 'invalid snapshot format'
+        return data, None
+    except (OSError, ValueError) as e:
+        return None, str(e)
+
+
+def load_install_snapshot(mods_dir, mod_id, snap_dir=None):
+    data, _err = load_install_snapshot_status(mods_dir, mod_id, snap_dir)
+    return data
 
 
 def save_snapshot_from_desc(mods_dir, desc, snap_dir=None, overrides=None):
@@ -2581,10 +2776,12 @@ def save_snapshot_from_desc(mods_dir, desc, snap_dir=None, overrides=None):
     проверка обновлений увидит base==theirs и посчитает расхождение «правкой игрока» →
     мод навсегда исчезнет из обновлений (см. plan_actionable_sha, ветка player_only).
     None в overrides = убрать запись (базы для этого файла нет)."""
-    flat = {rp: m['sha256'] for rp, m in desc_files_flat(desc).items()}
+    flat = {rp: m['sha256'] for rp, m in desc_files_flat(desc).items()
+            if install_route(rp)[0] is not None}
     for rp, sha in (overrides or {}).items():
         if sha:
-            flat[rp] = sha
+            if install_route(rp)[0] is not None:
+                flat[rp] = sha
         else:
             flat.pop(rp, None)
     return save_install_snapshot(mods_dir, desc.get('id'), desc.get('version'),
@@ -2607,23 +2804,23 @@ def prune_orphans_by_snapshot(mods_dir, desc, snap_dir=None, log=print):
     if not old:
         return 0
     old_flat = old.get('files') or {}
-    # install-rel новых файлов (только модовые)
+    # install-rel новых файлов (только модовые, регистронезависимо для Windows)
     new_rel = set()
     for rp in desc_files_flat(desc):
         where, rel = install_route(rp)
         if where == 'mods' and rel is not None:
-            new_rel.add(rel.replace('\\', '/'))
+            new_rel.add(rel.replace('\\', '/').lower())
     removed, dirs = 0, set()
     for rp, sha in old_flat.items():
         where, rel = install_route(rp)
         if where != 'mods' or rel is None:
             continue                                  # игровые/корневые файлы не трогаем
         rel = rel.replace('\\', '/')
-        if rel in new_rel:
+        if rel.lower() in new_rel:
             continue                                  # файл остаётся в новом наборе
         p = mods_dir / rel
         try:
-            if p.is_file() and file_sha256(p) == sha:  # наш неизменённый файл — сирота
+            if p.is_file() and file_sha256(p).lower() == str(sha).lower():  # наш неизменённый файл — сирота
                 p.unlink()
                 removed += 1
                 dirs.add(p.parent)
@@ -2664,13 +2861,24 @@ def fetch_blobs(index, shas, token, tmp, log=print, progress_cb=None, should_can
     if part_cb:
         part_cb(0, len(chunks))
 
+    created_paths = []
+    created_lock = threading.Lock()
+
     def fetch(chunk):
         _check_cancel(should_cancel)
         meta = index['chunks'].get(chunk, {})
-        cpath = tmp / f'_chunk_{chunk}'
+        fd, tmp_name = tempfile.mkstemp(prefix='_chunk_', suffix='.zip', dir=str(tmp))
+        os.close(fd)
+        cpath = Path(tmp_name)
+        with created_lock:
+            created_paths.append(cpath)
         ctoken = token if meta.get('store') == 'github' else None
         pcb = (lambda d, t, _c=chunk: chunk_cb(_c, d, t)) if chunk_cb else None
-        download_url(meta['url'], ctoken, cpath, pcb, should_cancel, byte_cb)
+        try:
+            download_url(meta['url'], ctoken, cpath, pcb, should_cancel, byte_cb)
+        except BaseException:
+            cpath.unlink(missing_ok=True)
+            raise
         if chunk_cb:
             chunk_cb(chunk, 1, 1)                     # часть скачана целиком
         return chunk, cpath
@@ -2683,13 +2891,15 @@ def fetch_blobs(index, shas, token, tmp, log=print, progress_cb=None, should_can
         for fut in as_completed(futs):
             _check_cancel(should_cancel)
             chunk, cpath = fut.result()
-            with zipfile.ZipFile(cpath) as z:
-                for sh in need[chunk]:
-                    try:
-                        out[sh] = z.read(sh)
-                    except KeyError:
-                        log(f'⚠ файл с отпечатком {sh[:12]}… не нашёлся в архиве-части — пропускаю')
-            cpath.unlink(missing_ok=True)
+            try:
+                with zipfile.ZipFile(cpath) as z:
+                    for sh in need[chunk]:
+                        try:
+                            out[sh] = z.read(sh)
+                        except KeyError:
+                            log(f'⚠ файл с отпечатком {sh[:12]}… не нашёлся в архиве-части — пропускаю')
+            finally:
+                cpath.unlink(missing_ok=True)
             done += 1
             if part_cb:
                 part_cb(done, len(chunks))
@@ -2699,8 +2909,10 @@ def fetch_blobs(index, shas, token, tmp, log=print, progress_cb=None, should_can
         raise
     finally:
         ex.shutdown(wait=True)
-        for c in chunks:
-            (tmp / f'_chunk_{c}').unlink(missing_ok=True)
+        with created_lock:
+            leftovers = list(created_paths)
+        for p in leftovers:
+            p.unlink(missing_ok=True)
     return out
 
 
@@ -2777,26 +2989,33 @@ DECISION_DEFAULTS = {
 }
 
 
-def default_decision(status, has_snapshot=True):
+def default_decision(status, has_snapshot=True, snapshot_corrupt=False):
     """Дефолтное решение конфликта. БЕЗ снимка (готовая сборка — базы 3-way нет, и
     каждый отличающийся файл выглядит конфликтом) «обновить» означает взять НОВУЮ
-    версию, иначе обновление ничего не изменит. Со снимком конфликт настоящий (и
-    игрок, и мод правили один файл) → бережём правку игрока ('mine'). Удалённый в
-    новой версии файл не трогаем в любом случае ('keep')."""
+    версию, иначе обновление ничего не изменит. Со снимком — либо если снимок
+    существовал, но оказался повреждён (snapshot_corrupt=True) — бережём правку
+    игрока ('mine'). Удалённый в новой версии файл не трогаем ('keep')."""
+    if snapshot_corrupt:
+        return DECISION_DEFAULTS.get(status)
     if not has_snapshot and status in ('conflict_text', 'conflict_binary'):
         return 'theirs'
     return DECISION_DEFAULTS.get(status)
 
 
 def plan_update_merge(desc, mods_dir, index, token=None, log=print, snapshot=None,
-                      snap_dir=None, tmp_dir=None, progress_cb=None, should_cancel=None):
+                      snap_dir=None, tmp_dir=None, progress_cb=None, should_cancel=None,
+                      snapshot_corrupt=False):
     """Спланировать обновление мода с 3-way merge (НЕ пишет на диск).
     desc — новый дескриптор; snapshot — снимок прошлой установки (или авто-загрузка).
-    Возвращает план: {id, version_old/new, has_snapshot, actions:[...], summary}."""
+    Возвращает план: {id, version_old/new, has_snapshot, snapshot_corrupt, actions:[...], summary}."""
     mods_dir = Path(mods_dir)
     mod_id = desc.get('id')
     if snapshot is None:
-        snapshot = load_install_snapshot(mods_dir, mod_id, snap_dir)
+        snapshot, snap_err = load_install_snapshot_status(mods_dir, mod_id, snap_dir)
+        if snap_err:
+            snapshot_corrupt = True
+            log(f'⚠ {mod_id}: снимок прошлой установки повреждён — ваши правки сохранены '
+                f'по умолчанию, проверьте конфликты.')
     base = (snapshot or {}).get('files', {})            # relpath -> sha256
     theirs = desc_files_flat(desc)                      # relpath -> {sha256,kind}
     tmp = Path(tmp_dir or mods_dir.parent)
@@ -2807,17 +3026,27 @@ def plan_update_merge(desc, mods_dir, index, token=None, log=print, snapshot=Non
     # unpacked/…»). По ключам старый файл выходил «больше не нужен» и удалялся, а новый
     # по тому же месту — «без изменений»: «Обновить» стирало мод целиком. Проверка
     # обновлений сравнивает по месту на диске (install_relpath) — и план так же.
+    # Отвергнутые маршруты (install_route -> (None, None), напр. {userdocs}/...) исключаем.
     def place(rp):
-        return install_relpath(rp).replace('\\', '/').lower()
+        where, rel = install_route(rp)
+        if where is None or rel is None:
+            return None
+        return rel.replace('\\', '/').lower()
     tmeta = {**desc.get('files', {}).get('code', {}), **desc.get('files', {}).get('assets', {})}
     theirs_at, base_at = {}, {}
     for rp in sorted(theirs):                   # две копии одного места — как best_copies
-        cur = theirs_at.get(place(rp))
+        pl = place(rp)
+        if pl is None:
+            continue
+        cur = theirs_at.get(pl)
         if cur is None or (copy_rank(rp, (tmeta.get(rp) or {}).get('mtime'))
                            > copy_rank(cur, (tmeta.get(cur) or {}).get('mtime'))):
-            theirs_at[place(rp)] = rp
+            theirs_at[pl] = rp
     for rp in sorted(base):
-        base_at.setdefault(place(rp), rp)
+        pl = place(rp)
+        if pl is None:
+            continue
+        base_at.setdefault(pl, rp)
 
     disk = {}
     for pl in set(theirs_at) | set(base_at):
@@ -2839,7 +3068,9 @@ def plan_update_merge(desc, mods_dir, index, token=None, log=print, snapshot=Non
         rec = {'relpath': rp, 'kind': (tinfo or {}).get('kind', 'code'),
                'text': text, 'base': bsha, 'theirs': tsha, 'mine': msha}
         if tinfo is None:                       # был в прошлой версии, в новой нет
-            if msha is None or msha == bsha:
+            if msha is None:
+                rec['status'] = 'unchanged'        # файла уже нет на диске — удалять нечего
+            elif msha == bsha:
                 rec['status'] = 'deleted_clean'    # игрок не трогал -> удалить
             else:
                 rec['status'] = 'conflict_deleted'  # игрок правил -> спросить
@@ -2873,10 +3104,16 @@ def plan_update_merge(desc, mods_dir, index, token=None, log=print, snapshot=Non
         blobs = fetch_blobs(index, shas, token, tmp, log, progress_cb, should_cancel)
         for rp in both_text:
             r = recmap[rp]
+            if r['base'] not in blobs or r['theirs'] not in blobs:
+                r['status'] = 'conflict_text'
+                r['missing_blob'] = True
+                log(f'⚠ {install_relpath(rp)}: не удалось получить версию с сервера '
+                    f'для авто-слияния — требуется ваше решение')
+                continue
             fp = mods_dir / install_relpath(rp)
             mine_b = fp.read_bytes()
-            base_b = blobs.get(r['base'], b'')
-            theirs_b = blobs.get(r['theirs'], b'')
+            base_b = blobs[r['base']]
+            theirs_b = blobs[r['theirs']]
             merged, conflict = merge3_bytes(base_b, mine_b, theirs_b)
             if conflict:
                 r['status'] = 'conflict_text'
@@ -2888,6 +3125,7 @@ def plan_update_merge(desc, mods_dir, index, token=None, log=print, snapshot=Non
             'version_old': (snapshot or {}).get('version'),
             'version_new': desc.get('version'),
             'has_snapshot': snapshot is not None,
+            'snapshot_corrupt': bool(snapshot_corrupt),
             'actions': actions}
     plan['summary'] = summarize_plan(actions)
     return plan
@@ -2913,11 +3151,14 @@ def apply_update_plan(desc, plan, decisions, mods_dir, index, token=None, log=pr
     decisions = decisions or {}
     actions = plan['actions']
     has_snap = plan.get('has_snapshot', True)
+    snap_corrupt = bool(plan.get('snapshot_corrupt', False))
 
     need_theirs = set()
     for r in actions:
         st, rp, tsha = r['status'], r['relpath'], r.get('theirs')
-        dec = decisions.get(rp, default_decision(st, has_snap))
+        if install_route(rp)[0] is None:
+            continue
+        dec = decisions.get(rp, default_decision(st, has_snap, snap_corrupt))
         if st in ('add', 'update'):
             need_theirs.add(tsha)
         elif st in ('conflict_text', 'conflict_binary') and dec in ('theirs', 'both'):
@@ -2935,8 +3176,11 @@ def apply_update_plan(desc, plan, decisions, mods_dir, index, token=None, log=pr
     keep_base = {}
     for r in actions:
         st, rp, tsha = r['status'], r['relpath'], r.get('theirs')
-        fp = mods_dir / install_relpath(rp)
-        dec = decisions.get(rp, default_decision(st, has_snap))
+        where, rel = install_route(rp)
+        if where is None or rel is None:
+            continue
+        fp = mods_dir / rel
+        dec = decisions.get(rp, default_decision(st, has_snap, snap_corrupt))
 
         if st in ('add', 'update'):
             data = blobs.get(tsha)
@@ -2950,10 +3194,15 @@ def apply_update_plan(desc, plan, decisions, mods_dir, index, token=None, log=pr
             else:
                 stats['written'] += 1
         elif st == 'automerge':
-            if not dry_run:
-                fp.parent.mkdir(parents=True, exist_ok=True)
-                fp.write_bytes(r['_merged'])
-            stats['merged'] += 1
+            merged_b = r.get('_merged')
+            if merged_b is None:
+                stats['skipped'] += 1
+                keep_base[rp] = r.get('base')
+            else:
+                if not dry_run:
+                    fp.parent.mkdir(parents=True, exist_ok=True)
+                    fp.write_bytes(merged_b)
+                stats['merged'] += 1
         elif st == 'deleted_clean':
             if not dry_run and fp.exists():
                 fp.unlink()
@@ -2969,18 +3218,26 @@ def apply_update_plan(desc, plan, decisions, mods_dir, index, token=None, log=pr
             stats['conflict'] += 1
             if dec == 'theirs':
                 data = blobs.get(tsha)
-                if data is not None and not dry_run:
-                    fp.parent.mkdir(parents=True, exist_ok=True)
-                    fp.write_bytes(data)
-                stats['written'] += 1
+                if not dry_run and data is None:
+                    stats['skipped'] += 1
+                    keep_base[rp] = r.get('base')
+                else:
+                    if not dry_run:
+                        fp.parent.mkdir(parents=True, exist_ok=True)
+                        fp.write_bytes(data)
+                    stats['written'] += 1
             elif dec == 'both':
                 data = blobs.get(tsha)
-                if data is not None and not dry_run:
-                    side = fp.with_name(fp.name + '.srnew')
-                    side.parent.mkdir(parents=True, exist_ok=True)
-                    side.write_bytes(data)
-                stats['sidecar'] += 1
-                keep_base[rp] = r.get('base')  # сам файл остался прежним (новая — рядом)
+                if not dry_run and data is None:
+                    stats['skipped'] += 1
+                    keep_base[rp] = r.get('base')
+                else:
+                    if not dry_run:
+                        side = fp.with_name(fp.name + '.srnew')
+                        side.parent.mkdir(parents=True, exist_ok=True)
+                        side.write_bytes(data)
+                    stats['sidecar'] += 1
+                    keep_base[rp] = r.get('base')  # сам файл остался прежним (новая — рядом)
             else:                              # 'mine' — оставить файл игрока
                 stats['kept'] += 1
                 keep_base[rp] = r.get('base')
@@ -3073,11 +3330,16 @@ def index_path(mods_dir, snap_dir=None):
 
 def load_disk_index(mods_dir, snap_dir=None):
     p = index_path(mods_dir, snap_dir)
-    return json.loads(p.read_text(encoding='utf-8')) if p.exists() else None
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding='utf-8'))
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError):
+            return None
+    return None
 
 
 def save_disk_index(mods_dir, index, snap_dir=None):
     p = index_path(mods_dir, snap_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(index, ensure_ascii=False), encoding='utf-8')
+    _atomic_write_text(p, json.dumps(index, ensure_ascii=False), encoding='utf-8')
     return p

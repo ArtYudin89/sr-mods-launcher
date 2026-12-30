@@ -485,7 +485,7 @@ function wireUI() {
   // настройки
   $('setCancelBtn').onclick = () => hide('settingsOverlay');
   $('setSaveBtn').onclick = saveSettings;
-  $('setBrowseBtn').onclick = async () => { const p = await api().browse_game(); if (p) $('setGamePath').value = p; };
+  $('setBrowseBtn').onclick = async () => { const p = await api().pick_game_folder(); if (p) $('setGamePath').value = p; };
   $('setUpdateBtn').onclick = manualCheckUpdate;
   $('forkAddBtn').onclick = addFork;
   // база в настройках меняется сразу (как селектор в панели) + перерисовать порядок
@@ -1551,10 +1551,13 @@ async function doClearMods() {
         trUI`Подтвердите ещё раз: удалить <b>${info.count}</b> файл(ов) модов?<br>
          <span style="color:var(--muted)">Отменить будет нельзя.</span>`,
         () => api().clear_mods().then((r) => {
-          if (r.ok) {
+          if (r && r.ok) {
             toast(trUI`Удалено файлов: ${r.removed}` + (r.kept ? trUI` · сохранено базовых: ${r.kept}` : ''), 'ok');
             refreshTree();
-          } else toast(r.error, 'err');
+          } else {
+            toast((r && r.error) || trUI('Не удалось очистить папку модов'), 'err');
+            if (r && r.partial) refreshTree();
+          }
         }),
         null,
         { okLabel: trUI`🗑 Да, удалить ${info.count}`, cancelLabel: trUI('Нет, отмена'), okDanger: true, okSwap: true });
@@ -1851,12 +1854,28 @@ async function launchGame() {
   }
 }
 async function browseGame() {
+  if (busy) {
+    toast(trUI('Идёт операция — папку игры можно сменить после её окончания.'), 'err');
+    return;
+  }
   const p = await api().browse_game();
   if (p) { STATE.game_path = p; applyState(); refreshTree(); toast(trUI('Папка игры выбрана'), 'ok'); }
 }
 
 // ───────── профили/настройки ─────────
-async function switchProfile(name) { STATE = await api().switch_profile(name); applyState(); selected.clear(); activeIid = null; relMid = null; renderRelList(null); refreshTree(); }
+async function switchProfile(name) {
+  const res = await api().switch_profile(name);
+  if (!res || res.ok === false || res.busy) {
+    toast((res && res.error) || trUI('Идёт операция — профиль можно сменить после её окончания.'), 'err');
+    return;
+  }
+  STATE = res;
+  if ((STATE.current_profile || '').toLowerCase() !== String(name || '').toLowerCase()) {
+    applyState();
+    return;
+  }
+  applyState(); selected.clear(); activeIid = null; relMid = null; renderRelList(null); refreshTree();
+}
 const PRESET_CAMPS = ['universe', 'redux', 'original'];   // вшитые пресеты «всё одной метки»
 let CAMPCHOICES = null;        // кэш get_camp_choices (сборки для быстрого старта)
 let QUICK_SEL = '';            // выбранная сборка во вкладке «Быстрый старт»
@@ -1959,7 +1978,7 @@ async function startCheckUpdates(afterDetect = false) {
   try {
     const st = await api().get_update_order();
     if (!st?.ok) { toast(st?.error || trUI('Не удалось получить состояние'), 'err'); return; }
-    if (!st.base) {
+    if (!st.base && !st.has_mercs) {
       if (afterDetect) {
         toast(trUI('Выберите базовую сборку в полном виде и повторите проверку.'), 'warn');
         return;
@@ -1968,7 +1987,7 @@ async function startCheckUpdates(afterDetect = false) {
         trUI('Для проверки обновлений нужно знать базовую сборку.<br>Определить её автоматически по файлам в папке Mods?'),
         detectBaseForUpdate,
         null, { okLabel: trUI('Определить автоматически'), cancelLabel: trUI('Отмена') });
-    } else if (st.needs_order) {
+    } else if (st.base && st.needs_order) {
       openOrderDialog(st, runUpdateCheck);
     } else {
       await runUpdateCheck();
@@ -2046,8 +2065,8 @@ function renderProfList() {
   const box = $('profList');
   const profs = STATE.profiles || [];
   box.innerHTML = profs.map((p) => {
-    const cur = p === STATE.current_profile;
-    const del = (p === 'default')
+    const cur = (p || '').toLowerCase() === (STATE.current_profile || '').toLowerCase();
+    const del = ((p || '').toLowerCase() === 'default')
       ? '<span style="width:26px"></span>'
       : trUI`<button class="btn ghost danger prof-del" data-prof="${esc(p)}" title="Удалить профиль">✕</button>`;
     return `<div class="prof-row${cur ? ' cur' : ''}" data-prof="${esc(p)}">
@@ -2057,17 +2076,27 @@ function renderProfList() {
   box.querySelectorAll('.prof-row').forEach((el) => el.onclick = (e) => {
     if (e.target.closest('.prof-del')) return;          // клик по ✕ не переключает
     const name = el.dataset.prof;
-    if (name !== STATE.current_profile) pickProfile(name);
+    if ((name || '').toLowerCase() !== (STATE.current_profile || '').toLowerCase()) pickProfile(name);
   });
   box.querySelectorAll('.prof-del').forEach((b) => b.onclick = (e) => {
     e.stopPropagation(); deleteProfileByName(b.dataset.prof);
   });
 }
 async function pickProfile(name) {
-  STATE = await api().switch_profile(name);
+  const res = await api().switch_profile(name);
+  if (!res || res.ok === false || res.busy) {
+    toast((res && res.error) || trUI('Идёт операция — профиль можно сменить после её окончания.'), 'err');
+    return;
+  }
+  STATE = res;
+  if ((STATE.current_profile || '').toLowerCase() !== String(name || '').toLowerCase()) {
+    applyState();
+    renderProfList();
+    return;
+  }
   applyState(); selected.clear(); activeIid = null; relMid = null; renderRelList(null); refreshTree();
   renderProfList();                                     // окно остаётся открытым
-  toast(trUI`Профиль: ${name}`, 'ok');
+  toast(trUI`Профиль: ${STATE.current_profile}`, 'ok');
 }
 async function createProfile() {
   const name = $('newProfName').value.trim(); if (!name) return;
@@ -2206,13 +2235,22 @@ async function manualCheckUpdate() {
 }
 async function saveSettings() {
   const token = $('setToken').value;
-  // форки сохраняем отдельным вызовом; пустой token сохранит ранее введённый (бэкенд)
-  const fr = await api().set_forks(FORKS.map((f) => ({ repo: f.repo, token: f.token || '' })));
-  const res = await api().save_settings($('setGamePath').value, $('setRepo').value,
-    token === '' ? null : token, $('setBase').value);
-  if (res && res.busy) { toast(res.error, 'err'); return; }   // идёт операция — не сохраняем
+  // папку игры, репозиторий, токен, базу и форки сохраняем одним вызовом:
+  // при busy=True или ошибке записи отказ сохраняет прежние источники и путь без частичных изменений
+  const forks = FORKS.map((f) => ({ repo: f.repo, token: f.token || '' }));
+  let res;
+  try {
+    res = await api().save_settings($('setGamePath').value, $('setRepo').value,
+      token === '' ? null : token, $('setBase').value, forks);
+  } catch (e) {
+    toast((e && e.message) || trUI('Не удалось сохранить настройки'), 'err');
+    return;
+  }
+  if (!res || res.ok === false || res.busy) {
+    toast((res && res.error) || trUI('Не удалось сохранить настройки'), 'err');
+    return;
+  }
   STATE = res;
-  if (fr && fr.forks) STATE.forks = fr.forks;
   applyState(); refreshTree(); hide('settingsOverlay'); toast(trUI('Настройки сохранены'), 'ok');
 }
 async function setViewMode(mode) {
@@ -2544,7 +2582,10 @@ function onMergePlan(plan) {
   if (conflicts.length) {
     // ── режим РЕШЕНИЙ: видны только конфликты, авто-изменения — под спойлером ──
     $('mergeTitle').textContent = trUI`Решения по обновлению · ${plan.id || ''}`;
-    head.innerHTML = trUI`<div class="mg-intro">Всё остальное уже готово к установке. Осталось выбрать по ${mgFiles(conflicts.length)}:</div>`;
+    const corruptWarn = plan.snapshot_corrupt
+      ? trUI('<div class="mg-warn" style="color:var(--warn);margin-bottom:8px">⚠ Снимок прошлой установки повреждён: ваши файлы выбраны по умолчанию, чтобы не потерять правки.</div>')
+      : '';
+    head.innerHTML = corruptWarn + trUI`<div class="mg-intro">Всё остальное уже готово к установке. Осталось выбрать по ${mgFiles(conflicts.length)}:</div>`;
     cf.innerHTML = conflicts.map((c, i) => {
       const seg = c.options.map((o) =>
         `<button type="button" class="seg-b${o.code === c.default ? ' on' : ''}" data-code="${esc(o.code)}">${esc(uiMessage(o.label))}</button>`).join('');

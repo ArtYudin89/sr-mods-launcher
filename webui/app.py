@@ -9,6 +9,7 @@
 Запуск:  python webui/app.py
 Старый tkinter-лаунчер (launcher.py) остаётся рабочим до полной готовности нового.
 """
+import copy
 import json
 import os
 import re
@@ -103,7 +104,7 @@ IS_RWT = bool(EMBEDDED_TOKEN)
 # из репозитория ({version, url?, notes?}). url можно оставить пустым — тогда показ без
 # ссылки на скачивание (просто «доступна новая версия»).
 # ВНИМАНИЕ: при релизе выставить реальный следующий номер (текущий публичный > 0.13.1).
-LAUNCHER_VERSION = '0.32.0'
+LAUNCHER_VERSION = '0.32.1'
 RELEASE_REF = 'state/launcher_release.json'
 # Use the published archive and digest together. The archive includes native game files.
 XENOMODS_VERSION = '1.1.0'
@@ -270,6 +271,22 @@ def load_json(path, default):
     return dict(default) if isinstance(default, dict) else default
 
 
+_WIN_RESERVED_NAMES = {'con', 'prn', 'aux', 'nul'} | {
+    f'{p}{n}' for p in ('com', 'lpt') for n in range(1, 10)
+}
+
+
+def _validate_profile_name(name):
+    """Проверить имя профиля на пустоту и запрещённые символы пути Windows."""
+    name = (name or '').strip()
+    if not name:
+        return None, 'Укажите имя профиля.'
+    if ('..' in name or re.search(r'[\\/:*?"<>|\x00-\x1f]', name)
+            or name.endswith('.') or name.split('.')[0].lower() in _WIN_RESERVED_NAMES):
+        return None, 'Имя профиля содержит недопустимые символы.'
+    return name, None
+
+
 class Api:
     """Мост JS → Python. Каждый публичный метод доступен из window.pywebview.api."""
 
@@ -284,19 +301,27 @@ class Api:
         self.profile['mods'] = []          # очередь — сессионная (как в старом GUI)
         # рантайм-состояние
         self.busy = False
+        self._op_lock = threading.Lock()
         self._game_launch_lock = threading.Lock()
         self._cancel = threading.Event()
         self._paused = threading.Event()   # ⏸ пауза операции (гейт в should_cancel)
         self._chunk_prog = {}              # chunk -> доля скачанного (плавная полоса)
         self._chunk_lock = threading.Lock()
+        self._remote_gen = 0               # версия удалённого кэша (защита от устаревших фоновых ответов)
         self._catalog_cache = None
         self._packs_cache = None
         self._camps_idx = None             # (by_base, by_leaf) -> множества сборок мода
         self._cat_by_repo = {}             # repo -> catalog (кэш каталогов форков)
         self._idx_by_repo = {}             # repo -> chunk-index (кэш индексов форков)
         self._fork_man_cache = {}          # (repo,camp,unit,which) -> манифест форка
+        self._fix_files_cache = {}         # source фикс-пака -> {relpath: meta}
+        self._fork_date_cache = {}         # repo форка -> ISO-дата последнего коммита
+        self._unit_man_cache = {}          # (camp,unit) -> (code_man, asset_man)
         self._pub_cache = {}               # camp -> {install_rel: sha} (опубликованные файлы)
         self._pub_cache_all = None         # [(source, {install_rel: sha})] по ВСЕМ сборкам
+        self._pub_cache_all_incomplete = False
+        self._failed_units = set()         # 'camp/unit', чьи описи/форки не загрузились в последнем проходе
+        self._last_fork_overlay_failed = False
         self._pub_mtimes_all = {}          # source -> {install_rel: dev-дата} (те же карты)
         self._warming_labels = False       # идёт фоновый прогрев карт файлов для меток
         self._warm_labels_tries = 0        # попыток прогрева меток при запуске (ограничено)
@@ -304,6 +329,7 @@ class Api:
         self._fixparent = {}
         self._sections = {}
         self._names = {}
+        self._disk_names = {}
         self._descs = {}
         self._disk_index = None
         self._dl_bytes = 0
@@ -344,8 +370,9 @@ class Api:
         self._emit('log', {'msg': str(msg), 'v': True})
 
     def _save_config(self):
-        CONFIG_FILE.write_text(json.dumps(self.config, ensure_ascii=False, indent=2),
-                               encoding='utf-8')
+        core._atomic_write_text(
+            CONFIG_FILE, json.dumps(self.config, ensure_ascii=False, indent=2),
+            encoding='utf-8')
 
     def _load_profile(self, name):
         p = PROFILES_DIR / f'{name}.json'
@@ -355,7 +382,8 @@ class Api:
 
     def _save_profile(self):
         self.profile['updated'] = datetime.now().isoformat()
-        (PROFILES_DIR / f'{self.profile["name"]}.json').write_text(
+        core._atomic_write_text(
+            PROFILES_DIR / f'{self.profile["name"]}.json',
             json.dumps(self.profile, ensure_ascii=False, indent=2), encoding='utf-8')
         if self.profile['name'] not in self.config['profiles']:
             self.config['profiles'].append(self.profile['name'])
@@ -384,28 +412,49 @@ class Api:
         Основной задаёт, какие моды вообще существуют; форки переопределяют файлы."""
         return self._forks() + [{'repo': self._repo(), 'token': self._token()}]
 
+    def _lock(self):
+        """Общая блокировка для резервирования операций и переключения профиля/настроек."""
+        lk = self.__dict__.get('_op_lock')
+        if lk is None:
+            lk = self.__dict__['_op_lock'] = threading.Lock()
+        return lk
+
     def _catalog_for(self, repo, token):
         """Каталог конкретного репо (с кэшем). Для основного — общий self._catalog_cache."""
+        self._last_catalog_error = None
+        gen = getattr(self, '_remote_gen', 0)
         if repo == self._repo():
             if self._catalog_cache is None:
-                self._catalog_cache = core.load_catalog(
-                    'descriptors/catalog.json', repo, token) or {}
+                data = core.load_catalog('descriptors/catalog.json', repo, token) or {}
+                if getattr(self, '_remote_gen', 0) == gen:
+                    self._catalog_cache = data
+                return data
             return self._catalog_cache
-        if repo not in self._cat_by_repo:
+        cache = self.__dict__.setdefault('_cat_by_repo', {})
+        if repo not in cache:
             try:
-                self._cat_by_repo[repo] = core.load_catalog(
-                    'descriptors/catalog.json', repo, token) or {}
+                data = core.load_catalog('descriptors/catalog.json', repo, token) or {}
+            except core.OperationCancelled:
+                raise
             except Exception as e:
+                self._last_catalog_error = e
                 self.log(f'⚠ репозиторий исправлений {repo}: каталог не загрузился ({e})')
-                self._cat_by_repo[repo] = {}
-        return self._cat_by_repo[repo]
+                return {}
+            if getattr(self, '_remote_gen', 0) == gen:
+                cache[repo] = data
+            return data
+        return cache[repo]
 
     def _index_for(self, repo, token, desc=None):
         """chunk-index конкретного репо (с кэшем)."""
-        if repo not in self._idx_by_repo:
-            self._idx_by_repo[repo] = core.load_chunk_index(
-                desc=desc, repo=repo, token=token)
-        return self._idx_by_repo[repo]
+        gen = getattr(self, '_remote_gen', 0)
+        cache = self.__dict__.setdefault('_idx_by_repo', {})
+        if repo not in cache:
+            data = core.load_chunk_index(desc=desc, repo=repo, token=token)
+            if getattr(self, '_remote_gen', 0) == gen:
+                cache[repo] = data
+            return data
+        return cache[repo]
 
     def _overlay(self, mod_id, source=None):
         """Эффективный дескриптор мода с наложением форков + объединённый индекс.
@@ -417,6 +466,7 @@ class Api:
         if mod_id not in main_cat:
             return None, None              # нет в основном -> не ставим
         descs, indexes = [], []
+        main_loaded = False
         for src in sources:
             repo, tok = src['repo'], src['token']
             cat = main_cat if src is main else self._catalog_for(repo, tok)
@@ -432,17 +482,16 @@ class Api:
                 d = None
             if not d:
                 continue
+            if src is main:
+                main_loaded = True
             descs.append(d)
             try:
                 indexes.append(self._index_for(repo, tok, desc=d))
             except Exception as e:
                 self.log(f'⚠ {repo}: список файлов на сервере раздачи не загрузился ({e})')
-        if not descs:
-            return None, None
-        if not d and any('base_sha256' in meta for desc in descs
-                         for track in ('code', 'assets')
-                         for meta in (desc.get('files', {}).get(track) or {}).values()):
-            self.log(f'⚠ Исправление {mod_id} пропущено: нет описания исходного пака.')
+        if not descs or not main_loaded:
+            if descs and not main_loaded:
+                self.log(f'⚠ Исправление {mod_id} пропущено: нет описания исходного пака.')
             return None, None
         return core.merge_descriptors(descs, log=self.log), core.merge_chunk_indexes(indexes)
 
@@ -461,7 +510,7 @@ class Api:
                     indexes.append(oidx)
         return core.merge_chunk_indexes(indexes) if indexes else None
 
-    def _overlay_theirs(self, desc, source, allow=True):
+    def _overlay_theirs(self, desc, source, allow=True, strict=False):
         """Для merge: наложить форки НА ПЕРЕДАННЫЙ desc (не перерезолвя основной
         дескриптор!). -> (desc, index). Важно: `desc` уже может быть слиянием base+fixes
         варианта (_full_variant_descriptor) — если вместо этого перерезолвить основной по
@@ -489,16 +538,26 @@ class Api:
         fork_descs, fork_indexes, fork_repos, fork_mtimes = [], [], [], []
         for src in self._forks():                     # только форки, ВЫСШИЙ приоритет первым
             repo, tok = src['repo'], src['token']
+            self._last_catalog_error = None
             cat = self._catalog_for(repo, tok)
+            if strict and getattr(self, '_last_catalog_error', None) is not None:
+                raise self._last_catalog_error
             fkey = mod_id if mod_id in cat else (base_id if base_id in cat else None)
             if not fkey:
                 continue                              # форк не содержит этот мод
             try:
                 d = core.descriptor_for({'id': fkey}, cat, repo, tok)
+            except core.OperationCancelled:
+                raise
             except Exception as e:
                 self.log(f'⚠ репозиторий исправлений {repo}: описание мода {fkey} '
-                         f'не загрузилось ({e})'); d = None
+                         f'не загрузилось ({e})')
+                if strict:
+                    raise
+                d = None
             if not d:
+                if strict:
+                    raise RuntimeError(f'не удалось загрузить описание мода {fkey} из {repo}')
                 continue
             fork_descs.append(d); fork_repos.append(repo)
             try:
@@ -512,27 +571,22 @@ class Api:
                          f'раздачи не загрузился ({e})')
         if not fork_descs:
             return desc, main_index
-        # НАЛОЖЕНИЕ ПО install-rel, а НЕ по RAW-пути дескриптора. Форк и основной дескриптор
-        # используют РАЗНЫЕ корни raw-пути для одного физического файла (напр.
-        # 'Universe Redux Fixes_unpacked/Mods/…' у форка vs '{app}/Mods/…' у основного).
-        # merge_descriptors ключует по raw-пути → форк НЕ перекрывает файл, а плодит
-        # фантом-дубль: план даёт ложный conflict (base=None) или пустышку и расходится с
-        # детектом, который сверяет по install-rel. Здесь для каждого файла форка берём его
-        # install-rel и ПЕРЕЗАПИСЫВАЕМ sha того же файла в desc, СОХРАНЯЯ raw-путь основного
-        # (снимок/3-way ключуются по нему). Файлы форка без пары в desc добавляем как есть.
+        # НАЛОЖЕНИЕ ПО каноническому маршруту (where, rel_lower), а НЕ по RAW-пути.
         files = {'code': dict((desc.get('files') or {}).get('code') or {}),
                  'assets': dict((desc.get('files') or {}).get('assets') or {})}
-        main_by_ir = {}                               # install-rel -> (kind, raw) основного
+        main_by_ir = {}                               # _route_key -> (kind, raw) основного
         for kind in ('code', 'assets'):
             for raw in files[kind]:
-                main_by_ir.setdefault(core.install_relpath(raw), (kind, raw))
-        done_ir = set()                               # install-rel уже перекрыт (высший форк победил)
+                rk = core._route_key(raw)
+                if rk is not None:
+                    main_by_ir.setdefault(rk, (kind, raw))
+        done_ir = set()                               # _route_key уже перекрыт (высший форк победил)
         for fd, frepo, fmt in zip(fork_descs, fork_repos, fork_mtimes):   # высший форк первым
             for kind in ('code', 'assets'):
                 for fraw, fmeta in ((fd.get('files') or {}).get(kind) or {}).items():
-                    ir = core.install_relpath(fraw)
-                    if ir in done_ir:
-                        continue                      # более приоритетный форк уже занял файл
+                    ir = core._route_key(fraw)
+                    if ir is None or ir in done_ir:
+                        continue                      # отброшенный путь или более приоритетный форк уже занял файл
                     hit = main_by_ir.get(ir)
                     if 'base_sha256' in fmeta:
                         base = files[hit[0]][hit[1]] if hit else None
@@ -561,35 +615,57 @@ class Api:
         return merged, index
 
     def _fork_manifest(self, repo, tok, camp, unit, which):
-        """Манифест форка для пака camp/unit (which='code'|'assets'). {} если нет."""
+        """Манифест форка для пака camp/unit (which='code'|'assets').
+        {} — штатное отсутствие (404, кэшируется); None — временный сбой чтения (НЕ кэшируется)."""
+        gen = getattr(self, '_remote_gen', 0)
         key = (repo, camp, unit, which)
-        if key not in self._fork_man_cache:
-            path = f'mods/{camp}/{unit}/{which}.manifest.json'
-            try:
-                self._fork_man_cache[key] = core._load_manifest(repo, path, tok) or {}
-            except Exception:
-                self._fork_man_cache[key] = {}
-        return self._fork_man_cache[key]
+        cache = self.__dict__.setdefault('_fork_man_cache', {})
+        if key in cache:
+            return cache[key]
+        path = f'mods/{camp}/{unit}/{which}.manifest.json'
+        try:
+            data = core._load_manifest(repo, path, tok) or {}
+        except core.OperationCancelled:
+            raise
+        except Exception as e:
+            self.vlog(f'⚠ репозиторий исправлений {repo}: не удалось прочитать {path} ({e})')
+            return None
+        if getattr(self, '_remote_gen', 0) == gen:
+            cache[key] = data
+        return data
 
     def _fork_unit_overlay(self, camp, unit):
         """Наложение форков на пак camp/unit для bulk-установки. Форк должен держать
         файлы под тем же путём пака (mods/camp/unit/*.manifest.json). Возвращает
         (fork_files {relpath:(sha,kind)}, fork_index) или (None, None) если форков/
-        совпадений нет. Приоритет: высший форк выигрывает по совпавшему пути."""
+        совпадений нет. Приоритет: высший форк выигрывает по совпавшему пути.
+        При временном сбое чтения форка/исходной описи выставляет _last_fork_overlay_failed=True."""
+        self._last_fork_overlay_failed = False
         forks = self._forks()
         if not forks:
             return None, None
         merged = {}
+        merged_keys = set()
         indexes = []
         upstream = None
+        upstream_failed = False
+        failed = False
+
         for src in forks:                          # высший приоритет первым
             repo, tok = src['repo'], src['token']
             cm = self._fork_manifest(repo, tok, camp, unit, 'code')
             am = self._fork_manifest(repo, tok, camp, unit, 'assets')
+            if cm is None or am is None:
+                failed = True
+            cm = cm or {}
+            am = am or {}
             if not cm and not am:
                 continue
             for kind, man in (('code', cm), ('asset', am)):
                 for rp, meta in (man or {}).items():
+                    rkey = core._route_key(rp)
+                    if rkey is None:
+                        continue
                     if 'base_sha256' in meta:
                         if upstream is None:
                             originals = {}
@@ -597,20 +673,32 @@ class Api:
                                 path = f'mods/{camp}/{unit}/{track}.manifest.json'
                                 try:
                                     originals.update(core._load_manifest(self._repo(), path, self._token()) or {})
-                                except (OSError, ValueError):
+                                except core.OperationCancelled:
+                                    raise
+                                except Exception:
+                                    upstream_failed = True
+                                    failed = True
                                     self.log(f'⚠ Не удалось сверить {path} с исходным паком.')
-                            upstream = {core.install_route(raw): (raw, data)
-                                        for raw, data in core.best_copies(originals).items()}
-                        rp, base = upstream.get(core.install_route(rp), (rp, None))
+                            upstream = {core._route_key(raw): (raw, data)
+                                        for raw, data in core.best_copies(originals).items()
+                                        if core._route_key(raw) is not None}
+                        if upstream_failed:
+                            continue
+                        rp, base = upstream.get(rkey, (rp, None))
                         if not core.overlay_matches(meta, base, rp, self.log):
                             continue
-                    if rp not in merged:           # высший приоритет уже занял путь
+                    if rkey not in merged_keys and rp not in merged:  # высший приоритет уже занял путь
+                        merged_keys.add(rkey)
                         merged[rp] = (meta['sha256'], kind)
             try:
                 indexes.append(self._index_for(repo, tok))
+            except core.OperationCancelled:
+                raise
             except Exception as e:
+                failed = True
                 self.log(f'⚠ репозиторий исправлений {repo}: список файлов на сервере '
                          f'раздачи не загрузился ({e})')
+        self._last_fork_overlay_failed = failed
         if not merged:
             return None, None
         return merged, core.merge_chunk_indexes(indexes)
@@ -621,28 +709,44 @@ class Api:
         мог подобрать лучший вариант мода, как делает обновление (pick_disk_variant)."""
         if camp in self._pub_cache:
             return self._pub_cache[camp]
+        gen = getattr(self, '_remote_gen', 0)
         repo, tok = self._repo(), self._token()
         packs = self._get_packs(tok)
         units = [p for p in packs.values()
                  if p.get('camp') == camp or p.get('camp') == 'shared']
         out = []
+        had_error = False
         for p in units:
             if self.should_cancel():
                 raise core.OperationCancelled()
             c, u = p.get('camp'), p.get('name')
+            unit_failed = False
             try:
                 cm = core._load_manifest(repo, f'mods/{c}/{u}/code.manifest.json', tok)
+            except core.OperationCancelled:
+                raise
             except Exception:
                 cm = {}
+                unit_failed = True
+                had_error = True
             try:
                 am = core._load_manifest(repo, f'mods/{c}/{u}/assets.manifest.json', tok)
+            except core.OperationCancelled:
+                raise
             except Exception:
                 am = {}
+                unit_failed = True
+                had_error = True
+            self._last_fork_overlay_failed = False
             ff, _fidx = self._fork_unit_overlay(c, u)
-            fmap = core.published_files(cm, am, ff)
-            if fmap:
-                out.append((f'{c}/{u}', fmap))
-        self._pub_cache[camp] = out
+            if getattr(self, '_last_fork_overlay_failed', False):
+                had_error = True
+            if not unit_failed:
+                fmap = core.published_files(cm, am, ff)
+                if fmap:
+                    out.append((f'{c}/{u}', fmap))
+        if not had_error and getattr(self, '_remote_gen', 0) == gen:
+            self._pub_cache[camp] = out
         return out
 
     def _all_unit_maps(self):
@@ -653,30 +757,67 @@ class Api:
         контент под теми же путями ShusRangers/* → сверка с базовой сборкой всегда
         расходится, а обновление пишет другой вариант → они никогда не сходятся."""
         if self._pub_cache_all is not None:
+            self._pub_cache_all_incomplete = False
+            self._failed_units = set()
             return self._pub_cache_all
+        gen = getattr(self, '_remote_gen', 0)
         repo, tok = self._repo(), self._token()
         packs = self._get_packs(tok)
+        man_cache = self.__dict__.setdefault('_unit_man_cache', {})
         out = []
         mtimes = {}                              # source -> {install_rel: dev-дата}
+        failed = []
+        failed_set = set()
         for p in packs.values():
             if self.should_cancel():
                 raise core.OperationCancelled()
             c, u = p.get('camp'), p.get('name')
-            try:
-                cm = core._load_manifest(repo, f'mods/{c}/{u}/code.manifest.json', tok)
-            except Exception:
-                cm = {}
-            try:
-                am = core._load_manifest(repo, f'mods/{c}/{u}/assets.manifest.json', tok)
-            except Exception:
-                am = {}
+            ukey = (c, u)
+            src_key = f'{c}/{u}'
+            unit_failed = False
+            if ukey in man_cache and getattr(self, '_remote_gen', 0) == gen:
+                cm, am = man_cache[ukey]
+            else:
+                try:
+                    cm = core._load_manifest(repo, f'mods/{c}/{u}/code.manifest.json', tok)
+                except core.OperationCancelled:
+                    raise
+                except Exception as e:
+                    cm = {}
+                    unit_failed = True
+                    self.vlog(f'⚠ не удалось прочитать опись кода {c}/{u}: {e}')
+                try:
+                    am = core._load_manifest(repo, f'mods/{c}/{u}/assets.manifest.json', tok)
+                except core.OperationCancelled:
+                    raise
+                except Exception as e:
+                    am = {}
+                    unit_failed = True
+                    self.vlog(f'⚠ не удалось прочитать опись ассетов {c}/{u}: {e}')
+                if not unit_failed and getattr(self, '_remote_gen', 0) == gen:
+                    man_cache[ukey] = (cm, am)
+            self._last_fork_overlay_failed = False
             ff, _fidx = self._fork_unit_overlay(c, u)
+            fork_failed = bool(getattr(self, '_last_fork_overlay_failed', False))
+            if unit_failed or fork_failed:
+                failed.append(src_key)
+                failed_set.add(src_key)
+                continue
             pmeta = core.published_meta(cm, am, ff)
             if pmeta:
-                out.append((f'{c}/{u}', {rel: sha for rel, (sha, _mt) in pmeta.items()}))
-                mtimes[f'{c}/{u}'] = {rel: mt for rel, (_sha, mt) in pmeta.items()}
+                out.append((src_key, {rel: sha for rel, (sha, _mt) in pmeta.items()}))
+                mtimes[src_key] = {rel: mt for rel, (_sha, mt) in pmeta.items()}
+        if getattr(self, '_remote_gen', 0) != gen:
+            return out
         self._pub_mtimes_all = mtimes
-        self._pub_cache_all = out
+        self._failed_units = failed_set
+        self._pub_cache_all_incomplete = bool(failed)
+        if failed:
+            self.log(f'⚠ Не удалось прочитать описи части паков ({len(failed)}) — '
+                     f'часть обновлений может быть не видна.')
+            self.vlog('Не прочитаны описи паков: ' + ', '.join(failed))
+        else:
+            self._pub_cache_all = out
         return out
 
     def _warm_variant_labels(self):
@@ -697,7 +838,9 @@ class Api:
             return                              # нечего сверять — на диске нет модов
         if self._warm_labels_tries >= 2:
             return
+        gen = getattr(self, '_remote_gen', 0)
         self._warming_labels = True
+        self._warming_gen = gen
         self._warm_labels_tries += 1
 
         def bg():
@@ -706,8 +849,9 @@ class Api:
             except Exception:
                 pass
             finally:
-                self._warming_labels = False
-            if self._pub_cache_all is not None:
+                if getattr(self, '_warming_gen', None) == gen:
+                    self._warming_labels = False
+            if getattr(self, '_remote_gen', 0) == gen and self._pub_cache_all is not None:
                 self._emit('tree_dirty')        # метки готовы → фронт перезапросит дерево
         threading.Thread(target=bg, daemon=True).start()
 
@@ -821,11 +965,15 @@ class Api:
                                                 tok).items():
                 metas[rp] = dict(meta, kind=kind)
                 main[rp] = (meta['sha256'], kind)
+        self._last_fork_overlay_failed = False
         ff, _fidx = self._fork_unit_overlay(c, u)
+        if getattr(self, '_last_fork_overlay_failed', False):
+            raise RuntimeError(f'не удалось загрузить исправления для {key}')
         forked = set()
         if ff:
+            forked_rkeys = {rk for rk in (core._route_key(frp) for frp in ff) if rk is not None}
             for rp, (sha, kind) in core.overlay_manifest(main, ff).items():
-                if rp in ff:
+                if rp in ff or core._route_key(rp) in forked_rkeys:
                     metas[rp] = {'sha256': sha, 'kind': 'assets' if kind == 'asset' else kind}
                     forked.add(rp)
         return core.best_copies(metas, forked)
@@ -834,6 +982,7 @@ class Api:
         """[(источник, его fix_parent 'сборка/пак', {relpath: meta})] — паки исправлений
         сборки camp с файлами в папке мода mid, в порядке установки сборки (ранг,
         load_order). Для core.overlay_fix_layers. Описи паков — кэш на сессию."""
+        gen = getattr(self, '_remote_gen', 0)
         packs = self._get_packs(self._token())
         cache = self.__dict__.setdefault('_fix_files_cache', {})
         keys = [k for k, p in packs.items()
@@ -843,10 +992,14 @@ class Api:
         low = mid.lower()
         layers = []
         for key in keys:
-            if key not in cache:
-                cache[key] = self._unit_raw_files(key)
+            if key in cache and getattr(self, '_remote_gen', 0) == gen:
+                raw_files = cache[key]
+            else:
+                raw_files = self._unit_raw_files(key)
+                if getattr(self, '_remote_gen', 0) == gen:
+                    cache[key] = raw_files
             mine = {}
-            for rp, meta in cache[key].items():
+            for rp, meta in raw_files.items():
                 where, rel = core.install_route(rp)
                 rl = (rel or '').replace('\\', '/').lower()
                 if where == 'mods' and (rl == low or rl.startswith(low + '/')):
@@ -856,13 +1009,15 @@ class Api:
                 layers.append((key, f'{camp}/{fp}' if fp else None, mine))
         return layers
 
-    def _with_camp_fixes(self, desc, source=None, owners=None):
+    def _with_camp_fixes(self, desc, source=None, owners=None, strict=False):
         """Дескриптор мода + паки исправлений его сборки, которые кладут файлы в папку мода,
         — как при установке сборки целиком (core.overlay_fix_layers). Без этого установка по
         одному моду и обновление ставили файлы без исправлений сборки, а проверка обновлений
         после установки сборки звала их «обновить» назад (сверка sr-lab 12–13.10.2026).
         source — 'сборка/пак' варианта (по умолчанию desc['source']); owners —
-        {relpath: источник} слитого дескриптора. -> (дескриптор, {relpath: источник})."""
+        {relpath: источник} слитого дескриптора. -> (дескриптор, {relpath: источник}).
+        strict=True (путь обновления): при сбое чтения описей исправлений пробрасываем ошибку,
+        чтобы неполный дескриптор не привёл к ложному удалению установленных файлов."""
         owners = dict(owners or {})
         if not desc or not desc.get('files'):
             return desc, owners
@@ -872,11 +1027,16 @@ class Api:
         if not camp or not mid:
             return desc, owners
         try:
-            packs = self._get_packs(self._token())
+            packs = (self._get_packs_strict(self._token()) if strict
+                     else self._get_packs(self._token()))
             layers = self._camp_fix_layers(camp, mid, only=self._pinned_sources(packs).get(mid))
         except core.OperationCancelled:
             raise
         except Exception as e:
+            if strict:
+                self.log(f'⚠ Не удалось прочитать описи исправлений ({e}) — '
+                         f'обновление мода {mid} пропущено.')
+                raise
             self.vlog(f'⚠ Не получилось прочитать паки исправлений сборки ({e}) — мод {mid} '
                       f'беру без них.')
             return desc, owners
@@ -897,13 +1057,14 @@ class Api:
         """Проверить обновления ПОФАЙЛОВОЙ сверкой: хеши файлов на диске (из индекса)
         против опубликованных манифестов (+форки). extra — подтверждённые доп.строки
         порядка сборок (из диалога). Запускается фоном."""
-        if self.busy:
-            return {'ok': False, 'error': 'Уже идёт операция.'}
-        if extra is not None:
-            self.set_update_extra(extra)
-        if self._game_root() is None:
-            return {'ok': False, 'error': 'Сначала укажите папку игры.'}
-        self.busy = True
+        with self._lock():
+            if self.busy:
+                return {'ok': False, 'error': 'Уже идёт операция.'}
+            if extra is not None:
+                self.set_update_extra(extra)
+            if self._game_root() is None:
+                return {'ok': False, 'error': 'Сначала укажите папку игры.'}
+            self.busy = True
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Проверка обновлений'})
@@ -1000,7 +1161,8 @@ class Api:
             # доступные на сервере блобы: файлы, которых нет на HF, скачать нельзя →
             # не считаем их обновлением (иначе вечный ложный «⬆ обновление»)
             avail = set()
-            complete = bool(cat) and author_ok
+            complete = (bool(cat) and author_ok
+                        and not getattr(self, '_pub_cache_all_incomplete', False))
             try:
                 cidx = core.load_chunk_index(repo=self._repo(), token=self._token())
                 avail |= set(cidx.get('blobs', {}))
@@ -1029,6 +1191,8 @@ class Api:
             # нечего»). Возвращаем фикс-детей в набор источников слияния → детект==апдейт.
             fix_children = self._fix_children_map()
             pinned = self._pinned_sources()      # явный выбор версии сужает источники
+            failed_units = set(getattr(self, '_failed_units', ()) or ())
+            packs_all = self._get_packs(self._token()) if failed_units else {}
             for mid, m in idx.get('mods', {}).items():
                 if self.should_cancel():
                     raise core.OperationCancelled()
@@ -1077,25 +1241,46 @@ class Api:
                         camp_srcs.add(csrc)        # выбранный источник обязан участвовать
                 for s in list(camp_srcs):          # + свёрнутые фикс-юниты (overlaid_fixes)
                     camp_srcs |= fix_children.get(s, set())
+                # Если не загрузился хотя бы один нужный источнику пак (основной или
+                # пак исправлений этой сборки), цель неполна — пропускаем мод, чтобы не
+                # вывести ложное удаление файлов из отсутствия данных.
+                if failed_units:
+                    tcamp_fixes = {
+                        k for k, p in packs_all.items()
+                        if p.get('camp') == tcamp and core.is_fix_tier(p.get('tier'))
+                        and (mid not in pinned or k in pinned[mid])
+                    }
+                    missing_srcs = (camp_srcs | tcamp_fixes) & failed_units
+                    if missing_srcs:
+                        self.vlog(f'{mid}: пропущен при проверке — не прочитаны описи: '
+                                  + ', '.join(sorted(missing_srcs)))
+                        continue
                 # + паки исправлений сборки с файлами в папке мода по пути (чинят и моды
                 # чужих паков) — установка сборки их ставит, и цель обязана их видеть
                 camp_srcs |= self._camp_fix_sources(tcamp, mid, umap,
                                                     only=pinned.get(mid))
-                theirs = self._merged_camp_files(mid, umap, camp_srcs)
-                if not theirs:
+                theirs_full = self._merged_camp_files(mid, umap, camp_srcs)
+                if not theirs_full:
                     continue                       # ни один логический вариант не лёг на диск
-                unavail += sum(1 for s in theirs.values() if s not in avail)
-                theirs = {r: s for r, s in theirs.items() if s in avail}
-                if not theirs:
-                    continue                       # нечего скачать с сервера
+                unavail += sum(1 for s in theirs_full.values() if s not in avail)
+                theirs = {r: s for r, s in theirs_full.items() if s in avail}
                 # снимок (если ставили лаунчером) — чтобы НЕ считать правки игрока обновлением
                 base = {}
-                snap = core.load_install_snapshot(mods_dir, mid)
+                snap, snap_err = core.load_install_snapshot_status(mods_dir, mid)
+                if snap_err:
+                    self.log(f'⚠ {mid}: снимок установки повреждён ({snap_err}) — '
+                             f'проверьте конфликты при обновлении.')
                 if snap:
-                    base = {core.install_relpath(rp): sha
-                            for rp, sha in (snap.get('files') or {}).items()}
+                    for rp, sha in (snap.get('files') or {}).items():
+                        w, rel = core.install_route(rp)
+                        if w != 'mods' or rel is None:
+                            continue
+                        base[rel.replace('\\', '/')] = sha
+                if not theirs and not base:
+                    continue                       # нечего скачать с сервера
                 force = {r for r, s in theirs.items() if s in fork_blobs}
-                n = core.plan_actionable_sha(theirs, base, disk, force_rels=force)
+                n = core.plan_actionable_sha(theirs, base, disk, force_rels=force,
+                                             full_theirs=theirs_full)
                 if n:
                     ups[mid] = {'n': n, 'camp': tcamp}
             self._updates = ups
@@ -1220,11 +1405,18 @@ class Api:
         return order
 
     def get_update_order(self):
-        """Для диалога/настроек: {base, order, all_camps, needs_order}. needs_order=False →
-        все установленные моды есть в базовой сборке, окно порядка можно НЕ показывать."""
+        """Для диалога/настроек: {base, order, all_camps, needs_order, has_mercs}.
+        needs_order=False → все установленные моды есть в базовой сборке, окно порядка можно
+        НЕ показывать. has_mercs=True → установлен отдельный комплект Universe Mercs."""
+        has_mercs = False
+        try:
+            mods_dir = self._mods_dir() if self._game_root() is not None else None
+            has_mercs = bool(mods_dir and universe_mercs.managed(mods_dir))
+        except Exception:
+            has_mercs = False
         return {'ok': True, 'base': (self.profile.get('base') or ''),
                 'order': self._update_order(), 'all_camps': list(CAMP_KEYS),
-                'needs_order': self._needs_order()}
+                'needs_order': self._needs_order(), 'has_mercs': has_mercs}
 
     def _needs_order(self):
         """Нужно ли показывать окно порядка сборок. True, если (а) уже настроены доп.строки,
@@ -1274,11 +1466,12 @@ class Api:
     def autodetect_base(self):
         """Определить базу по файлам в Mods (sha base-паков) и проставить в панель.
         Фоновая операция: хеширует диск и сравнивает с base-инсталляторами сборок."""
-        if self.busy:
-            return {'ok': False, 'error': 'Уже идёт операция.'}
-        if self._game_root() is None:
-            return {'ok': False, 'error': 'Сначала укажите папку игры.'}
-        self.busy = True
+        with self._lock():
+            if self.busy:
+                return {'ok': False, 'error': 'Уже идёт операция.'}
+            if self._game_root() is None:
+                return {'ok': False, 'error': 'Сначала укажите папку игры.'}
+            self.busy = True
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Определение базы'})
@@ -1286,6 +1479,7 @@ class Api:
         return {'ok': True}
 
     def _autodetect_base_worker(self):
+        status, error = 'Готово', False
         try:
             mods_dir = self._mods_dir()
             cat = self._catalog_for(self._repo(), self._token())
@@ -1308,11 +1502,17 @@ class Api:
                 self.log('Не понял, какая сборка стоит: знакомых файлов сборки в игре нет.')
             self._emit('tree_dirty')
         except core.OperationCancelled:
+            status = 'Отменено'
             self.log('Определение сборки отменено.')
         except Exception as e:
+            status, error = 'Ошибка', True
             self.log(f'ОШИБКА определения сборки: {e}')
-        self.busy = False
-        self._emit('op_end', {'status': 'Готово'})
+        finally:
+            self.busy = False
+            payload = {'status': status}
+            if error:
+                payload['error'] = True
+            self._emit('op_end', payload)
 
     def _game_root(self):
         """Папка игры по НАСТРОЕННОМУ пути. Определяется ДЕТЕРМИНИРОВАННО из строки, без
@@ -1337,19 +1537,23 @@ class Api:
         return p
 
     def _mods_dir(self):
-        # Папку Mods создаём ТОЛЬКО когда задан реальный путь игры — иначе вернём
-        # путь-заглушку рядом с exe, НО НЕ создаём её (чтобы не плодить пустую Mods
-        # около лаунчера до выбора игры). Читающие вызовы переживают отсутствие папки.
-        # ВАЖНО: root is None теперь бывает лишь при НЕзаданном пути игры — при заданном
-        # пути моды никогда не уедут в папку лаунчера, даже при осечке файловой системы.
+        # Для чтения только вычисляем путь root / 'Mods' БЕЗ mkdir — опечатка в пути игры
+        # не должна создавать отсутствующий каталог на диске.
         root = self._game_root()
         if root is None:
             return ROOT / 'Mods'
-        d = root / 'Mods'
-        try:
-            d.mkdir(parents=True, exist_ok=True)
-        except Exception:
-            pass
+        return root / 'Mods'
+
+    def _ensure_mods_dir(self):
+        """Путь Mods для записи: создаём подпапку Mods только если корень игры уже существует."""
+        d = self._mods_dir()
+        root = self._game_root()
+        if root is not None and d == root / 'Mods':
+            try:
+                if root.exists():
+                    d.mkdir(parents=False, exist_ok=True)
+            except Exception:
+                pass
         return d
 
     def _require_game(self):
@@ -1520,9 +1724,10 @@ class Api:
         откатится на открытие страницы релиза."""
         if not FROZEN:
             return {'ok': False, 'error': 'dev'}
-        if self.busy:
-            return {'ok': False, 'error': 'Уже идёт операция.'}
-        self.busy = True
+        with self._lock():
+            if self.busy:
+                return {'ok': False, 'error': 'Уже идёт операция.'}
+            self.busy = True
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Обновление лаунчера'})
@@ -3022,24 +3227,34 @@ class Api:
     def _lazy_load_catalog(self):
         if self._catalog_cache is not None or getattr(self, '_cat_loading', False):
             return
+        gen = getattr(self, '_remote_gen', 0)
+        repo, tok = self._repo(), self._token()
         self._cat_loading = True
+        self._cat_loading_gen = gen
 
         def bg():
             try:
-                self._catalog_cache = core.load_catalog(
-                    'descriptors/catalog.json', self._repo(), self._token()) or {}
-            except Exception:
-                self._catalog_cache = {}
-            self._camps_idx = None          # перестроить индекс вариантов на свежем каталоге
-            try:
-                pk = core.load_packs('state/packs.json', self._repo(), self._token())
-                self._packs_cache = pk
-                self._fixparent = {p['name']: p['fix_parent']
-                                   for p in pk.values() if p.get('fix_parent')}
-            except Exception:
-                self._fixparent = {}
-            self._cat_loading = False
-            self._emit('tree_dirty')        # фронт перезапросит дерево
+                try:
+                    cat = core.load_catalog('descriptors/catalog.json', repo, tok) or {}
+                except Exception:
+                    cat = {}
+                try:
+                    pk = core.load_packs('state/packs.json', repo, tok)
+                    fp = {p['name']: p['fix_parent']
+                          for p in pk.values() if p.get('fix_parent')}
+                except Exception:
+                    pk = None
+                    fp = {}
+                if getattr(self, '_remote_gen', 0) == gen:
+                    self._catalog_cache = cat
+                    self._camps_idx = None          # перестроить индекс вариантов на свежем каталоге
+                    if pk is not None:
+                        self._packs_cache = pk
+                    self._fixparent = fp
+                    self._emit('tree_dirty')        # фронт перезапросит дерево
+            finally:
+                if getattr(self, '_cat_loading_gen', None) == gen:
+                    self._cat_loading = False
         threading.Thread(target=bg, daemon=True).start()
 
     # ───────── настройки/профили ─────────
@@ -3142,39 +3357,8 @@ class Api:
         self._save_config()
         return True
 
-    def save_settings(self, game_path, repo, token, base):
-        # во время операции окно настроек ОТКРЫВАЕТСЯ (смотреть/менять оформление можно),
-        # но подмена папки игры/репозитория на лету увела бы текущую закачку мимо цели
-        if self.busy:
-            return {'ok': False, 'busy': True, 'error':
-                    'Идёт операция — папку игры и репозиторий можно сменить после её '
-                    'окончания. Оформление и прочее меняются свободно.'}
-        self.profile['game_path'] = (game_path or '').strip()
-        self.profile['base'] = (base or '').strip()
-        self.config['repo'] = (repo or '').strip()
-        if token is not None:
-            self.config['github_token'] = (token or '').strip()
-        self._invalidate_remote_cache()
-        self._save_profile()
-        return self.get_state()
-
-    def _invalidate_remote_cache(self):
-        self._catalog_cache = None
-        self._packs_cache = None
-        self._camps_idx = None
-        self._cat_by_repo = {}
-        self._idx_by_repo = {}
-        self._fork_man_cache = {}
-        self._pub_cache = {}
-        self._pub_cache_all = None
-        self._warm_labels_tries = 0          # каталог/кэш сброшены → разрешить новый прогрев меток
-        self._updates = {}
-        self._mercs_pending = None
-        self._cat_loading = False
-
-    def set_forks(self, forks):
-        """Сохранить список форков (доп. репозиториев). forks: [{'repo','token'}].
-        Приоритет = порядок в списке (первый — высший)."""
+    def _clean_forks(self, forks):
+        """Очистить список форков и сохранить прежний токен там, где новый не вводили."""
         prev = {f.get('repo'): (f.get('token') or '')
                 for f in self.config.get('forks', []) or []}
         clean = []
@@ -3186,10 +3370,163 @@ class Api:
             if not tok and repo in prev:
                 tok = prev[repo]          # токен не вводили заново -> сохранить прежний
             clean.append({'repo': repo, 'token': tok})
-        self.config['forks'] = clean
-        self._invalidate_remote_cache()
-        self._save_config()
-        return {'ok': True, 'forks': self._forks_public()}
+        return clean
+
+    def _clear_profile_game_state(self, prof=None):
+        """Сбросить сведения об установленных файлах при смене папки игры внутри профиля."""
+        target = self.profile if prof is None else prof
+        target.pop('base_files', None)
+        target.pop('installed_base', None)
+        target.pop('addon_files', None)
+        for m in target.get('mods', []):
+            m['last_downloaded'] = None
+            m['update_available'] = False
+
+    def _find_profile_name(self, name):
+        """Найти существующее имя профиля без учёта регистра (для Windows)."""
+        key = (name or '').strip().casefold()
+        if not key:
+            return None
+        for p in self.config.get('profiles', []) or []:
+            if str(p).casefold() == key:
+                return p
+        return None
+
+    @staticmethod
+    def _profile_file_exists(name):
+        """Есть ли на диске файл профиля с тем же именем (без учёта регистра)."""
+        if (PROFILES_DIR / f'{name}.json').exists():
+            return True
+        if PROFILES_DIR.is_dir():
+            key = (name or '').strip().casefold()
+            return any(p.stem.casefold() == key for p in PROFILES_DIR.glob('*.json'))
+        return False
+
+    def save_settings(self, game_path, repo, token, base, forks=None):
+        # во время операции окно настроек ОТКРЫВАЕТСЯ (смотреть/менять оформление можно),
+        # но подмена папки игры/репозитория на лету увела бы текущую закачку мимо цели
+        with self._lock():
+            if getattr(self, 'busy', False):
+                return {'ok': False, 'busy': True, 'error':
+                        'Идёт операция — папку игры и репозиторий можно сменить после её '
+                        'окончания. Оформление и прочее меняются свободно.'}
+            old_profile = copy.deepcopy(self.profile)
+            old_config = copy.deepcopy(self.config)
+            new_profile = copy.deepcopy(self.profile)
+            new_config = copy.deepcopy(self.config)
+            old_gp = (old_profile.get('game_path') or '').strip()
+            new_gp = (game_path or '').strip()
+            new_profile['game_path'] = new_gp
+            new_profile['base'] = (base or '').strip()
+            if new_gp != old_gp:
+                self._clear_profile_game_state(new_profile)
+            new_config['repo'] = (repo or '').strip()
+            if token is not None:
+                new_config['github_token'] = (token or '').strip()
+            if forks is not None:
+                new_config['forks'] = self._clean_forks(forks)
+            pname = new_profile.get('name') or self.current_profile or 'default'
+            profs = new_config.setdefault('profiles', [])
+            if not any(str(p).casefold() == pname.casefold() for p in profs):
+                profs.append(pname)
+            new_profile['updated'] = datetime.now().isoformat()
+            prof_path = PROFILES_DIR / f'{pname}.json'
+            old_prof_bytes = None
+            try:
+                if prof_path.exists():
+                    old_prof_bytes = prof_path.read_text(encoding='utf-8')
+            except OSError:
+                old_prof_bytes = None
+            try:
+                core._atomic_write_text(
+                    prof_path,
+                    json.dumps(new_profile, ensure_ascii=False, indent=2),
+                    encoding='utf-8')
+            except Exception as e:
+                return {'ok': False, 'error': f'Не удалось сохранить настройки: {e}'}
+            try:
+                core._atomic_write_text(
+                    CONFIG_FILE,
+                    json.dumps(new_config, ensure_ascii=False, indent=2),
+                    encoding='utf-8')
+            except Exception as e:
+                try:
+                    if old_prof_bytes is not None:
+                        core._atomic_write_text(prof_path, old_prof_bytes, encoding='utf-8')
+                    else:
+                        core._atomic_write_text(
+                            prof_path,
+                            json.dumps(old_profile, ensure_ascii=False, indent=2),
+                            encoding='utf-8')
+                except Exception:
+                    pass
+                self.profile = old_profile
+                self.config = old_config
+                return {'ok': False, 'error': f'Не удалось сохранить настройки: {e}'}
+            self.profile = new_profile
+            self.config = new_config
+            if new_gp != old_gp:
+                self._reset_game_caches(reload_index=True)
+            self._invalidate_remote_cache()
+            return self.get_state()
+
+    def _invalidate_remote_cache(self):
+        self._remote_gen = getattr(self, '_remote_gen', 0) + 1
+        self._catalog_cache = None
+        self._packs_cache = None
+        self._camps_idx = None
+        self._cat_by_repo = {}
+        self._idx_by_repo = {}
+        self._fork_man_cache = {}
+        self._fix_files_cache = {}
+        self._fork_date_cache = {}
+        self._unit_man_cache = {}
+        self._pub_cache = {}
+        self._pub_cache_all = None
+        self._pub_cache_all_incomplete = False
+        self._failed_units = set()
+        self._last_fork_overlay_failed = False
+        self._warm_labels_tries = 0          # каталог/кэш сброшены → разрешить новый прогрев меток
+        self._warming_labels = False
+        self._updates = {}
+        self._mercs_pending = None
+        self._cat_loading = False
+
+    def _reset_game_caches(self, reload_index=True):
+        """Сбросить кэши, привязанные к папке игры и профилю (индекс диска, найденные
+        обновления, ожидаемый Mercs, описи фикс-паков, кэши ModuleInfo)."""
+        self._disk_index = None
+        self._updates = {}
+        self._mercs_pending = None
+        self._fix_files_cache = {}
+        self._sections = {}
+        self._names = {}
+        self._disk_names = {}
+        self._descs = {}
+        self._inst_base_camp = None
+        if reload_index:
+            try:
+                mods_dir = self._mods_dir() if self._game_root() is not None else None
+                self._disk_index = core.load_disk_index(mods_dir) if mods_dir else None
+            except Exception:
+                self._disk_index = None
+
+    def set_forks(self, forks):
+        """Сохранить список форков (доп. репозиториев). forks: [{'repo','token'}].
+        Приоритет = порядок в списке (первый — высший)."""
+        with self._lock():
+            if getattr(self, 'busy', False):
+                return {'ok': False, 'busy': True, 'error':
+                        'Идёт операция — список репозиториев можно сменить после её окончания.'}
+            old_forks = copy.deepcopy(self.config.get('forks', []))
+            self.config['forks'] = self._clean_forks(forks)
+            try:
+                self._save_config()
+            except Exception as e:
+                self.config['forks'] = old_forks
+                return {'ok': False, 'error': f'Не удалось сохранить настройки: {e}'}
+            self._invalidate_remote_cache()
+            return {'ok': True, 'forks': self._forks_public()}
 
     def _forks_public(self):
         """Форки для UI: токен не отдаём целиком, только признак наличия."""
@@ -3197,41 +3534,79 @@ class Api:
                 for f in self._forks()]
 
     def switch_profile(self, name):
-        if name == self.current_profile:
+        with self._lock():
+            if getattr(self, 'busy', False):
+                return {**self.get_state(), 'ok': False, 'busy': True,
+                        'error': 'Идёт операция — профиль можно сменить после её окончания.'}
+            target = self._find_profile_name(name) or name
+            if (target or '').casefold() == (self.current_profile or '').casefold():
+                return self.get_state()
+            self._save_profile()
+            self.current_profile = target
+            self.config['last_profile'] = target
+            self.profile = self._load_profile(target)
+            self.profile['mods'] = []
+            self._reset_game_caches(reload_index=True)
+            self._save_config()
             return self.get_state()
-        self._save_profile()
-        self.current_profile = name
-        self.config['last_profile'] = name
-        self.profile = self._load_profile(name)
-        self.profile['mods'] = []
-        self._save_config()
-        return self.get_state()
 
     def new_profile(self, name):
-        name = (name or '').strip()
-        if not name or name in self.config['profiles']:
-            return {'ok': False, 'error': 'Профиль с таким именем уже есть.'}
-        self.config['profiles'].append(name)
-        self.current_profile = name
-        self.config['last_profile'] = name
-        self.profile = self._load_profile(name)
-        self._save_profile()
-        return {'ok': True, 'state': self.get_state()}
+        with self._lock():
+            if getattr(self, 'busy', False):
+                return {'ok': False, 'busy': True, 'error': 'Уже идёт операция.'}
+            name, err = _validate_profile_name(name)
+            if err:
+                return {'ok': False, 'error': err}
+            if (name.casefold() == 'default'
+                    or self._find_profile_name(name) is not None
+                    or self._profile_file_exists(name)):
+                return {'ok': False, 'error': 'Профиль с таким именем уже есть.'}
+            old_current = self.current_profile
+            old_profile = self.profile
+            old_config = copy.deepcopy(self.config)
+            fresh = {'name': name, 'game_path': '', 'mods': [], 'enabled': [],
+                     'base': '', 'fork': '', 'created': datetime.now().isoformat()}
+            self.config['profiles'].append(name)
+            self.current_profile = name
+            self.config['last_profile'] = name
+            self.profile = fresh
+            try:
+                self._save_profile()
+            except Exception as e:
+                self.current_profile = old_current
+                self.profile = old_profile
+                self.config = old_config
+                return {'ok': False, 'error': f'Не удалось сохранить настройки: {e}'}
+            self._reset_game_caches(reload_index=True)
+            return {'ok': True, 'state': self.get_state()}
 
     def delete_profile(self, name):
-        if name == 'default':
-            return {'ok': False, 'error': 'Профиль «default» удалить нельзя.'}
-        try:
-            (PROFILES_DIR / f'{name}.json').unlink(missing_ok=True)
-        except Exception:
-            pass
-        if name in self.config['profiles']:
-            self.config['profiles'].remove(name)
-        self.current_profile = 'default'
-        self.config['last_profile'] = 'default'
-        self.profile = self._load_profile('default')
-        self._save_config()
-        return {'ok': True, 'state': self.get_state()}
+        with self._lock():
+            stored = self._find_profile_name(name) or (name or '').strip()
+            if stored.casefold() == 'default':
+                return {'ok': False, 'error': 'Профиль «default» удалить нельзя.'}
+            is_active = stored.casefold() == (self.current_profile or '').casefold()
+            if getattr(self, 'busy', False) and is_active:
+                return {'ok': False, 'busy': True, 'error':
+                        'Идёт операция — активный профиль можно удалить после её окончания.'}
+            pfile = PROFILES_DIR / f'{stored}.json'
+            try:
+                if pfile.exists():
+                    pfile.unlink()
+            except OSError as e:
+                return {'ok': False, 'error': f'Не удалось удалить файл профиля: {e}'}
+            self.config['profiles'] = [
+                p for p in self.config.get('profiles', [])
+                if str(p).casefold() != stored.casefold()
+            ]
+            if is_active:
+                self.current_profile = 'default'
+                self.config['last_profile'] = 'default'
+                self.profile = self._load_profile('default')
+                self.profile['mods'] = []
+                self._reset_game_caches(reload_index=True)
+            self._save_config()
+            return {'ok': True, 'state': self.get_state()}
 
     def plan_enable(self, mid):
         """Каскад при включении мода mid (как подтверждение в игре): какие
@@ -3308,16 +3683,17 @@ class Api:
         if err:
             return {'ok': False, 'error': err}
         en = list(self.profile.get('enabled', []))
-        disk = set(self._disk_mods())
-        missing = [m for m in en if m not in disk]
+        disk_ci = {m.replace('\\', '/').lower() for m in self._disk_mods()}
+        missing = [m for m in en if m.replace('\\', '/').lower() not in disk_ci]
+        mods_dir = self._ensure_mods_dir()
         # порядок как в игре (по Priority) — иначе игра ругается «нарушение порядка
         # приоритета» и просит поправить при каждом запуске (отзыв 2)
         try:
-            ordered = core.order_modcfg(self._mods_dir(), en)
+            ordered = core.order_modcfg(mods_dir, en)
         except Exception:
             ordered = en
         try:
-            core.write_modcfg(self._mods_dir(), ordered)
+            core.write_modcfg(mods_dir, ordered)
         except Exception as e:
             return {'ok': False, 'error': str(e)}
         self.log(f'Записано в игру: подключено модов — {len(en)}.'
@@ -3377,7 +3753,7 @@ class Api:
 
     def open_mods_folder(self):
         try:
-            os.startfile(str(self._mods_dir()))  # noqa
+            os.startfile(str(self._ensure_mods_dir()))  # noqa
             return {'ok': True}
         except Exception as e:
             return {'ok': False, 'error': str(e)}
@@ -3418,16 +3794,40 @@ class Api:
         # (осталось от активного профиля отправителя) → любой файл, как ни назови,
         # импортировался как «default». Фолбэк на внутреннее имя — если стем пуст.
         base = (Path(path).stem.strip() or str(data.get('name') or '').strip() or 'imported')
+        valid_base, _err = _validate_profile_name(base)
+        if not valid_base:
+            base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', '_', base)
+            while '..' in base:
+                base = base.replace('..', '_')
+            base = base.strip('. ') or 'imported'
+            if base.split('.')[0].lower() in _WIN_RESERVED_NAMES:
+                base = 'profile_' + base
+            valid_base, _err = _validate_profile_name(base)
+            if not valid_base:
+                base = 'imported'
+            else:
+                base = valid_base
+        else:
+            base = valid_base
+        existing_ci = {str(p).casefold() for p in self.config.get('profiles', [])}
+        existing_ci.add('default')
+        if PROFILES_DIR.is_dir():
+            existing_ci |= {p.stem.casefold() for p in PROFILES_DIR.glob('*.json')}
         name, i = base, 2
-        while (PROFILES_DIR / f'{name}.json').exists():
+        while name.casefold() in existing_ci or (PROFILES_DIR / f'{name}.json').exists():
             name = f'{base} ({i})'; i += 1
         data['name'] = name
         data.setdefault('game_path', self.profile.get('game_path', ''))
         data['mods'] = []                      # очередь не переносим (сессионная)
         PROFILES_DIR.mkdir(exist_ok=True)
-        (PROFILES_DIR / f'{name}.json').write_text(
-            json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        if name not in self.config['profiles']:
+        try:
+            core._atomic_write_text(
+                PROFILES_DIR / f'{name}.json',
+                json.dumps(data, ensure_ascii=False, indent=2),
+                encoding='utf-8')
+        except Exception as e:
+            return {'ok': False, 'error': f'Не удалось сохранить профиль: {e}'}
+        if not any(str(p).casefold() == name.casefold() for p in self.config['profiles']):
             self.config['profiles'].append(name)
         self._save_config()
         self.log(f'Профиль загружен из файла: {name}')
@@ -3453,15 +3853,31 @@ class Api:
         except Exception as e:
             return {'ok': False, 'error': str(e)}
 
-    def browse_game(self):
+    def pick_game_folder(self):
+        """Только выбрать папку игры в системном диалоге (НЕ сохраняет в профиль)."""
         if not _WINDOW:
             return None
         res = _WINDOW.create_file_dialog(webview.FOLDER_DIALOG)
         if res:
-            path = res[0] if isinstance(res, (list, tuple)) else res
-            self.profile['game_path'] = path
-            self._save_profile()
-            return path
+            return res[0] if isinstance(res, (list, tuple)) else res
+        return None
+
+    def browse_game(self):
+        with self._lock():
+            if getattr(self, 'busy', False):
+                return None
+        path = self.pick_game_folder()
+        if path:
+            with self._lock():
+                if getattr(self, 'busy', False):
+                    return None
+                old_gp = (self.profile.get('game_path') or '').strip()
+                self.profile['game_path'] = path
+                if path.strip() != old_gp:
+                    self._clear_profile_game_state()
+                    self._reset_game_caches(reload_index=True)
+                self._save_profile()
+                return path
         return None
 
     def save_log(self, text):
@@ -3589,13 +4005,21 @@ class Api:
     def install(self, indices):
         if self.busy:
             return {'ok': False, 'error': 'Уже идёт операция.'}
+        gp_before = (self.profile.get('game_path') or '').strip()
         err = self._require_game()
         if err:
             return {'ok': False, 'error': err}
         indices = sorted(set(int(i) for i in indices))
         if not indices:
             return {'ok': False, 'error': 'Ничего не выбрано.'}
-        self.busy = True
+        with self._lock():
+            if self.busy:
+                return {'ok': False, 'error': 'Уже идёт операция.'}
+            if (self.profile.get('game_path') or '').strip() != gp_before:
+                err = self._require_game()
+                if err:
+                    return {'ok': False, 'error': err}
+            self.busy = True
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Установка'})
@@ -3670,12 +4094,31 @@ class Api:
     def _sha_sink(self, rel, target, data):
         pass  # индексация при установке — упрощённо опускаем в первой версии
 
-    def _get_packs(self, tok):
+    def _load_packs_cached(self, tok, strict=False):
         if self._packs_cache is None:
-            self._packs_cache = core.load_packs('state/packs.json', self._repo(), tok) or {}
-            self._fixparent = {p['name']: p['fix_parent']
-                               for p in self._packs_cache.values() if p.get('fix_parent')}
+            gen = getattr(self, '_remote_gen', 0)
+            try:
+                packs = core.load_packs('state/packs.json', self._repo(), tok, strict=True)
+            except core.OperationCancelled:
+                raise
+            except Exception:
+                if strict:
+                    raise
+                return {}
+            if getattr(self, '_remote_gen', 0) == gen:
+                self._packs_cache = packs
+                self._fixparent = {p['name']: p['fix_parent']
+                                   for p in packs.values() if p.get('fix_parent')}
+            return packs
         return self._packs_cache or {}
+
+    def _get_packs(self, tok):
+        return self._load_packs_cached(tok, strict=False)
+
+    def _get_packs_strict(self, tok):
+        if '_get_packs' in self.__dict__:
+            return self._get_packs(tok)
+        return self._load_packs_cached(tok, strict=True)
 
     @staticmethod
     def _unit_install_rank(p, packs):
@@ -3788,13 +4231,13 @@ class Api:
         return self._start_author_install('Universe Mercs', self._install_mercs_worker)
 
     def _start_author_install(self, name, worker, *args):
-        with self._game_launch_lock:
+        with self._lock(), self._game_launch_lock:
             if self.busy:
                 return {'ok': False, 'error': 'Уже идёт операция.'}
             error = self._require_game()
             if error:
                 return {'ok': False, 'error': error}
-            mods_dir = self._mods_dir()
+            mods_dir = self._ensure_mods_dir()
             exe = mods_dir.parent / 'Rangers.exe'
             if not exe.is_file():
                 return {'ok': False, 'error': f'Не найден Rangers.exe в {exe.parent}.'}
@@ -3894,47 +4337,94 @@ class Api:
                     and any(self._writes_game_root(m) for m in done)):
             self._reassert_addon_files(mods_dir, tok, keys)
 
+    @staticmethod
+    def _install_result_ok(res):
+        """Определить успех из возврата _install_one/_install_bulk_merged.
+        None/True -> успех (совместимо с тестами); False или dict с ok=False/missing>0 -> отказ."""
+        if res is False:
+            return False, None
+        if isinstance(res, dict):
+            if res.get('ok') is False:
+                return False, res.get('error')
+            miss = res.get('missing') or (res.get('stats') or {}).get('missing') or 0
+            if miss:
+                return False, f'не найдено на сервере файлов — {miss}'
+        return True, None
+
     def _install_worker(self, indices):
         tok = self._token()
-        mods_dir = self._mods_dir()
+        mods_dir = self._ensure_mods_dir()
         self.vlog(f'Ставлю в папку: {mods_dir}')
         self._dl_bytes = 0
         done = []
+        failed = 0
+        status, error = 'Готово', False
         try:
             for i in indices:
                 if i >= len(self.profile['mods']):
                     continue
                 m = self.profile['mods'][i]
-                self.log(f'=== {m.get("name", m.get("id", "?"))} ===')
+                label = m.get('name') or m.get('id') or '?'
+                self.log(f'=== {label} ===')
+                old_dl = m.get('last_downloaded')
+                old_upd = m.get('update_available')
                 try:
-                    self._install_one(m, mods_dir, tok)
+                    res = self._install_one(m, mods_dir, tok)
+                    ok, reason = self._install_result_ok(res)
+                    if not ok:
+                        failed += 1
+                        if reason:
+                            self.log(f'ОШИБКА {label}: {reason}')
+                        continue
                     m['last_downloaded'] = datetime.now().isoformat()
                     m['update_available'] = False
-                    done.append(m)
                     self._save_profile()
+                    done.append(m)
                     self._emit('tree_dirty')
                 except core.OperationCancelled:
                     raise
                 except Exception as e:
-                    self.log(f'ОШИБКА {m.get("name", "?")}: {e}')
+                    m['last_downloaded'] = old_dl
+                    m['update_available'] = old_upd
+                    failed += 1
+                    self.log(f'ОШИБКА {label}: {e}')
             self._addons_after_install(mods_dir, tok, done)
-            self.log(f'Установка закончена. Обработано пунктов набора: {len(done)}.')
-            self._finish_install(done, 'Готово')
+            if failed and not done:
+                self.log(f'Установка не удалась: ошибок — {failed}.')
+                status, error = 'Ошибка', True
+            elif failed:
+                self.log(f'Установка завершена с ошибками: установлено {len(done)}, ошибок — {failed}.')
+                status, error = 'Завершено с ошибками', True
+            else:
+                self.log(f'Установка закончена. Обработано пунктов набора: {len(done)}.')
+                status, error = 'Готово', False
         except core.OperationCancelled:
             self.log('Установка отменена.')
-            self._finish_install(done, 'Отменено')
+            status, error = 'Отменено', False
         except Exception as e:
             self.log(f'ОШИБКА установки: {e}')
-            self._finish_install(done, 'Ошибка')
+            status, error = 'Ошибка', True
+        self._finish_install(done, status, error=error)
 
-    def _finish_install(self, done, status):
-        # убрать успешно установленные из очереди (по id записи)
-        done_ids = {id(m) for m in done}
-        self.profile['mods'] = [m for m in self.profile.get('mods', [])
-                                if id(m) not in done_ids]
-        self._save_profile()
-        self.busy = False
-        self._emit('op_end', {'status': status})
+    def _finish_install(self, done, status, error=False):
+        # убрать успешно установленные из очереди (по id записи); отказ сохранения
+        # обрабатываем здесь один раз, чтобы op_end всегда отправлялся ровно один раз.
+        old_mods = list(self.profile.get('mods', []))
+        try:
+            if done:
+                done_ids = {id(m) for m in done}
+                self.profile['mods'] = [m for m in old_mods if id(m) not in done_ids]
+            self._save_profile()
+        except Exception as e:
+            self.profile['mods'] = old_mods
+            self.log(f'ОШИБКА сохранения профиля после установки: {e}')
+            status, error = 'Ошибка', True
+        finally:
+            self.busy = False
+        payload = {'status': status}
+        if error or status == 'Ошибка':
+            payload['error'] = True
+        self._emit('op_end', payload)
         self._emit('tree_dirty')
 
     def _mark_base_installed(self, camp, unit):
@@ -3951,8 +4441,10 @@ class Api:
         (base<mod<fixes, внутри — load_order), общий мод-id пишется один раз победителем,
         сироты убранного набора прунятся по снимку. Устраняет коллизию, когда два
         отдельных пака несут один мод-id в одну папку (п.10 cross-entry merge)."""
-        packs = self._get_packs(tok)
+        packs = self._get_packs_strict(tok)
         seen, order = {}, []
+        base_units = []
+        ok_entries, empty_entries = [], []
 
         def add_unit(p, tier=None, rank=None, lo=None):
             c, u = p.get('camp'), p.get('name')
@@ -3967,14 +4459,21 @@ class Api:
             seen[(c, u)] = d
             order.append(d)
             if d['tier'] == 'base':
-                self._mark_base_installed(c, u)
+                base_units.append((c, u))
 
         for m in entries:
             if m.get('type') == 'camp':
-                for p in self._camp_part_packs(m.get('camp'), packs,
-                                               m.get('part') or PART_ALL):
+                part_packs = self._camp_part_packs(m.get('camp'), packs,
+                                                   m.get('part') or PART_ALL)
+                if not part_packs:
+                    empty_entries.append(m)
+                    self.log(f'В сборке {camp_title(m.get("camp", ""))} для этой части ничего нет — пропускаю.')
+                    continue
+                ok_entries.append(m)
+                for p in part_packs:
                     add_unit(p)
             else:                                 # целый юнит
+                ok_entries.append(m)
                 p = packs.get(f"{m.get('camp')}/{m.get('unit')}")
                 if p:
                     add_unit(p)
@@ -3982,56 +4481,75 @@ class Api:
                     add_unit({'camp': m.get('camp'), 'name': m.get('unit')},
                              tier=None, rank=1, lo=999)
 
+        if not order:
+            return {'ok': False, 'error': 'в выбранных сборках нет доступных паков',
+                    'ok_entries': [], 'failed_entries': list(entries)}
+
         order.sort(key=lambda d: (d['_rank'], d['_lo']))
         units = [{k: v for k, v in d.items() if not k.startswith('_')} for d in order]
         self._pack_ctx = 'объединённые паки'
-        core.reconstruct_multi(
+        stats = core.reconstruct_multi(
             repo, units, mods_dir, tok, log=self.log, vlog=self.vlog, tmp_dir=self._download_dir(),
             should_cancel=self.should_cancel, part_cb=self._part_progress,
             byte_cb=self._byte_progress, prune_snap_id='__bulk_merge__',
             chunk_cb=self._chunk_progress, mod_sources=self._pinned_sources(packs),
             skip_mods=self._camp_skips(entries) | universe_mercs.managed(mods_dir))
+        has_missing = bool(isinstance(stats, dict) and stats.get('missing'))
+        if not has_missing:
+            for c, u in base_units:
+                self._mark_base_installed(c, u)
+        if empty_entries or has_missing:
+            err = (f'не найдено на сервере файлов — {stats["missing"]}' if has_missing
+                   else f'пустых частей сборки — {len(empty_entries)}')
+            return {'ok': False, 'stats': stats, 'error': err,
+                    'ok_entries': [] if has_missing else ok_entries,
+                    'failed_entries': list(entries) if has_missing else empty_entries}
+        return stats
 
     def _install_one(self, m, mods_dir, tok):
-        """Установить ОДНУ запись сборки (camp / unit / desc / zip)."""
+        """Установить ОДНУ запись сборки (camp / unit / desc / zip).
+        Возвращает {'ok': True, 'stats': ...} либо {'ok': False, 'error': ...}."""
         protected = universe_mercs.managed(mods_dir)
         if (m.get('mod') or m.get('id') or '').split('@')[0] in protected:
             raise ValueError('Этим модом управляет Universe Mercs.')
         if m.get('type') == 'camp':
-            packs = self._get_packs(tok)
+            packs = self._get_packs_strict(tok)
             units = sorted(self._camp_part_packs(m['camp'], packs,
                                                  m.get('part') or PART_ALL),
                            key=lambda p: (self._unit_install_rank(p, packs),
                                           p.get('load_order', 999)))
             if not units:
+                msg = f'В сборке {camp_title(m["camp"])} для этой части ничего нет.'
                 self.log(f'В сборке {camp_title(m["camp"])} для этой части ничего нет '
                          f'— пропускаю.')
-                return
-            # Единый идемпотентный проход по всему сборке: манифесты юнитов сливаются в
-            # ОДИН эффективный набор с приоритетом (порядок = низший→высший, кто позже —
-            # перезаписывает по целевому пути на диске). Иначе base/fixes/разные моды,
-            # делящие один файл, перезаписывали бы друг друга на КАЖДОЙ установке (сверка
-            # хешей никогда не сходится к нулю). См. core.reconstruct_camp.
+                return {'ok': False, 'error': msg}
             ulist = []
+            base_units = []
             for p in units:
                 ff, fidx = self._fork_unit_overlay(p['camp'], p['name'])
                 ulist.append({'unit': p['name'], 'tier': p.get('tier'),
                               'fix_parent': p.get('fix_parent'),
                               'fork_files': ff, 'fork_index': fidx})
                 if p.get('tier') == 'base':
-                    self._mark_base_installed(p['camp'], p['name'])
+                    base_units.append((p['camp'], p['name']))
             self._pack_ctx = f'сборка {m["camp"]}'
-            core.reconstruct_camp(
+            stats = core.reconstruct_camp(
                 m['repo'], m['camp'], ulist, mods_dir, tok,
                 log=self.log, vlog=self.vlog, tmp_dir=self._download_dir(), should_cancel=self.should_cancel,
                 part_cb=self._part_progress, byte_cb=self._byte_progress,
                 chunk_cb=self._chunk_progress,
                 mod_sources=self._pinned_sources(packs),
                 skip_mods=self._camp_skips([m]) | protected)
+            if isinstance(stats, dict) and stats.get('missing'):
+                return {'ok': False, 'stats': stats,
+                        'error': f'не найдено на сервере файлов — {stats["missing"]}'}
+            for c, u in base_units:
+                self._mark_base_installed(c, u)
+            return {'ok': True, 'stats': stats}
         elif m.get('type') == 'unit':
             self._pack_ctx = m.get('name', m.get('unit', ''))
             ff, fidx = self._fork_unit_overlay(m['camp'], m['unit'])
-            core.reconstruct_unit(
+            stats = core.reconstruct_unit(
                 m['repo'], m['camp'], m['unit'], mods_dir, tok,
                 self._progress, self.log, tmp_dir=self._download_dir(), mod=m.get('mod') or None,
                 should_cancel=self.should_cancel,
@@ -4039,6 +4557,10 @@ class Api:
                 chunk_cb=self._chunk_progress, vlog=self.vlog,
                 skip_present=True,             # «починка»: сверка хешей, качаем только отличия
                 fork_files=ff, fork_index=fidx, skip_mods=protected)
+            if isinstance(stats, dict) and stats.get('missing'):
+                return {'ok': False, 'stats': stats,
+                        'error': f'не найдено на сервере файлов — {stats["missing"]}'}
+            return {'ok': True, 'stats': stats}
         elif m.get('type') == 'desc':
             if m.get('url'):               # явный форк одного мода по URL (старое поведение)
                 idx = core.load_chunk_index(repo=self._repo(), token=tok)
@@ -4047,20 +4569,26 @@ class Api:
             else:                          # наложение форков поверх основного (по файлам)
                 desc, idx = self._overlay(m['id'], m.get('source'))
                 # + паки исправлений сборки по пути — как при установке сборки целиком
-                desc, _owners = self._with_camp_fixes(desc, m.get('source'))
+                desc, _owners = self._with_camp_fixes(desc, m.get('source'), strict=True)
             if desc:
                 if desc.get('overlaid'):
                     self.log('  (с дополнительными исправлениями от лаунчера)')
-                core.install_descriptor(
+                stats = core.install_descriptor(
                     desc, mods_dir, idx, tok, self._progress, self.log,
                     tmp_dir=self._download_dir(), should_cancel=self.should_cancel,
                     part_cb=self._part_progress, byte_cb=self._byte_progress,
                     chunk_cb=self._chunk_progress, vlog=self.vlog)
+                if isinstance(stats, dict) and stats.get('missing'):
+                    return {'ok': False, 'stats': stats,
+                            'error': f'не найдено на сервере файлов — {stats["missing"]}'}
+                return {'ok': True, 'stats': stats}
             else:
                 self.log('  этого мода нет в каталоге — ставить нечего')
+                return {'ok': False, 'error': 'не удалось получить описание мода'}
         else:
             core.install_zip(m['url'], mods_dir, tok, self._progress, self.log,
                              tmp_dir=self._download_dir(), should_cancel=self.should_cancel)
+            return {'ok': True}
 
     # ───────── установить всю сборку С ЗАВИСИМОСТЯМИ ─────────
     def install_set_with_deps(self):
@@ -4068,12 +4596,20 @@ class Api:
         каталожные моды (desc/unit-мод) через resolve_set (подтянуть Dependence)."""
         if self.busy:
             return {'ok': False, 'error': 'Уже идёт операция.'}
+        gp_before = (self.profile.get('game_path') or '').strip()
         err = self._require_game()
         if err:
             return {'ok': False, 'error': err}
-        if not self.profile.get('mods'):
-            return {'ok': False, 'error': 'В профиле пока нет позиций. Нажмите «➕ Добавить мод».'}
-        self.busy = True
+        with self._lock():
+            if self.busy:
+                return {'ok': False, 'error': 'Уже идёт операция.'}
+            if (self.profile.get('game_path') or '').strip() != gp_before:
+                err = self._require_game()
+                if err:
+                    return {'ok': False, 'error': err}
+            if not self.profile.get('mods'):
+                return {'ok': False, 'error': 'В профиле пока нет позиций. Нажмите «➕ Добавить мод».'}
+            self.busy = True
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Установка профиля'})
@@ -4081,62 +4617,68 @@ class Api:
         return {'ok': True}
 
     def _resolve_set_worker(self):
-        repo, tok = self._repo(), self._token()
-        sels, bulk = [], []
-        for m in self.profile.get('mods', []):
-            t = m.get('type')
-            if t == 'desc':
-                sels.append(self._desc_sel(m))
-            elif t == 'unit' and m.get('mod') and m['mod'] != BASE_MOD:
-                # '_base' — не мод каталога: resolve_set его не найдёт (в catalog.json
-                # таких записей нет) и он молча уехал бы в missing_deps. Его ставит
-                # reconstruct_unit(mod='_base') → ветка bulk ниже.
-                sel = {'id': m['mod']}
-                if m.get('camp') and m.get('unit'):
-                    sel['source'] = f"{m['camp']}/{m['unit']}"
-                sels.append(sel)
-            else:
-                bulk.append(m)                    # сборка / весь пак / zip
-        plan = None
-        if sels:
-            self.log('Проверяю, каких ещё модов не хватает для работы выбранных…')
-            try:
-                cat = core.load_catalog('descriptors/catalog.json', repo, tok)
-                plan = core.resolve_set(sels, cat, repo, tok)
-                protected = universe_mercs.managed(self._mods_dir())
-                for mid in list(plan['order']):
-                    if mid.split('@')[0] in protected:
-                        self.log(f'{mid} · Universe Mercs')
-                        plan['order'].remove(mid)
-                        plan['mods'].pop(mid, None)
-            except core.OperationCancelled:
-                self.log('Отменено.'); self._finish_set('Отменено'); return
-            except Exception as e:
-                self.log(f'ОШИБКА: не удалось составить список нужных модов ({e})')
-                self._finish_set('Ошибка'); return
-            if plan['added_deps']:
-                self.log('➕ доставлю моды, без которых выбранные не заработают: '
-                         + ', '.join(plan['added_deps']))
-            if plan['missing_deps']:
-                self.log('⚠ этих нужных модов в каталоге нет, поставить их лаунчер не может: '
-                         + ', '.join(plan['missing_deps']))
-            for a, b in plan['conflicts']:
-                self.log(f'⚠ КОНФЛИКТ: моды «{a}» и «{b}» вместе не работают')
-        self._pending_set = {'plan': plan, 'bulk': bulk, 'repo': repo, 'tok': tok}
-        order = (plan or {}).get('order', [])
-        # bulk-записи (целые сборки/паки/архивы) — считать в них моды поштучно не выходит
-        # (сборка ставится пофайлово через reconstruct_camp), поэтому передаём их описания,
-        # а фронт покажет «все моды сборки …» вместо бессмысленного «сборок: 1».
-        bulk_items = [{'type': m.get('type'), 'name': m.get('name', ''),
-                       'camp': m.get('camp', ''), 'mod': m.get('mod', ''),
-                       'part': m.get('part') or ''} for m in bulk]
-        self._emit('deps_confirm', {
-            'count': len(order), 'bulk': len(bulk), 'bulk_items': bulk_items,
-            'added_deps': (plan or {}).get('added_deps', []),
-            'missing_deps': (plan or {}).get('missing_deps', []),
-            'conflicts': [list(p) for p in (plan or {}).get('conflicts', [])],
-            'order': list(order)[:60],
-        })
+        try:
+            repo, tok = self._repo(), self._token()
+            sels, bulk = [], []
+            for m in self.profile.get('mods', []):
+                t = m.get('type')
+                if t == 'desc':
+                    sels.append(self._desc_sel(m))
+                elif t == 'unit' and m.get('mod') and m['mod'] != BASE_MOD:
+                    # '_base' — не мод каталога: resolve_set его не найдёт (в catalog.json
+                    # таких записей нет) и он молча уехал бы в missing_deps. Его ставит
+                    # reconstruct_unit(mod='_base') → ветка bulk ниже.
+                    sel = {'id': m['mod']}
+                    if m.get('camp') and m.get('unit'):
+                        sel['source'] = f"{m['camp']}/{m['unit']}"
+                    sels.append(sel)
+                else:
+                    bulk.append(m)                    # сборка / весь пак / zip
+            plan = None
+            if sels:
+                self.log('Проверяю, каких ещё модов не хватает для работы выбранных…')
+                try:
+                    cat = core.load_catalog('descriptors/catalog.json', repo, tok)
+                    plan = core.resolve_set(sels, cat, repo, tok)
+                    protected = universe_mercs.managed(self._mods_dir())
+                    for mid in list(plan['order']):
+                        if mid.split('@')[0] in protected:
+                            self.log(f'{mid} · Universe Mercs')
+                            plan['order'].remove(mid)
+                            plan['mods'].pop(mid, None)
+                except core.OperationCancelled:
+                    self.log('Отменено.'); self._finish_set('Отменено'); return
+                except Exception as e:
+                    self.log(f'ОШИБКА: не удалось составить список нужных модов ({e})')
+                    self._finish_set('Ошибка', error=True); return
+                if plan['added_deps']:
+                    self.log('➕ доставлю моды, без которых выбранные не заработают: '
+                             + ', '.join(plan['added_deps']))
+                if plan['missing_deps']:
+                    self.log('⚠ этих нужных модов в каталоге нет, поставить их лаунчер не может: '
+                             + ', '.join(plan['missing_deps']))
+                for a, b in plan['conflicts']:
+                    self.log(f'⚠ КОНФЛИКТ: моды «{a}» и «{b}» вместе не работают')
+            self._pending_set = {'plan': plan, 'bulk': bulk, 'repo': repo, 'tok': tok}
+            order = (plan or {}).get('order', [])
+            # bulk-записи (целые сборки/паки/архивы) — считать в них моды поштучно не выходит
+            # (сборка ставится пофайлово через reconstruct_camp), поэтому передаём их описания,
+            # а фронт покажет «все моды сборки …» вместо бессмысленного «сборок: 1».
+            bulk_items = [{'type': m.get('type'), 'name': m.get('name', ''),
+                           'camp': m.get('camp', ''), 'mod': m.get('mod', ''),
+                           'part': m.get('part') or ''} for m in bulk]
+            self._emit('deps_confirm', {
+                'count': len(order), 'bulk': len(bulk), 'bulk_items': bulk_items,
+                'added_deps': (plan or {}).get('added_deps', []),
+                'missing_deps': (plan or {}).get('missing_deps', []),
+                'conflicts': [list(p) for p in (plan or {}).get('conflicts', [])],
+                'order': list(order)[:60],
+            })
+        except core.OperationCancelled:
+            self.log('Отменено.'); self._finish_set('Отменено')
+        except Exception as e:
+            self.log(f'ОШИБКА: не удалось составить список нужных модов ({e})')
+            self._finish_set('Ошибка', error=True)
 
     def confirm_install_deps(self):
         ps = getattr(self, '_pending_set', None)
@@ -4154,53 +4696,80 @@ class Api:
 
     def _install_set_worker(self, ps):
         repo, tok = ps['repo'], ps['tok']
-        mods_dir = self._mods_dir()
+        mods_dir = self._ensure_mods_dir()
         self.vlog(f'Ставлю в папку: {mods_dir}')
         self._dl_bytes = 0
         plan, bulk = ps['plan'], ps['bulk']
         done = []
+        failed = 0
+        status, error = 'Готово', False
         try:
-            # cross-entry merge (п.10): 2+ манифестных bulk-записей (паков/сборок) ставим
-            # ОДНИМ проходом reconstruct_multi — иначе отдельные reconstruct_* затирают
-            # общий мод-id и плодят сирот (напр. Mod_Interface из «Солянки» и Huk'sShit).
-            # zip и одиночная запись — прежней логикой (нулевой риск регрессий).
-            # записи с 'mod' (напр. только базовые файлы игры) в объединённый проход НЕ
-            # берём: reconstruct_multi ставит юниты целиком и вместо одного псевдо-мода
-            # притащил бы весь пак.
             man_bulk = [m for m in bulk
                         if m.get('type') in ('camp', 'unit') and not m.get('mod')]
             if len(man_bulk) >= 2:
                 for m in man_bulk:
                     self.log(f'=== {m.get("name", "?")} ===')
+                saved_fields = [(m, m.get('last_downloaded'), m.get('update_available')) for m in man_bulk]
                 try:
-                    self._install_bulk_merged(man_bulk, mods_dir, tok, repo)
-                    now = datetime.now().isoformat()
-                    for m in man_bulk:
-                        m['last_downloaded'] = now
-                        m['update_available'] = False
-                        done.append(m)
-                    self._save_profile()
-                    self._emit('tree_dirty')
+                    res = self._install_bulk_merged(man_bulk, mods_dir, tok, repo)
+                    ok, reason = self._install_result_ok(res)
+                    if not ok:
+                        partial_ok = (res.get('ok_entries') if isinstance(res, dict) else None) or []
+                        partial_fail = (res.get('failed_entries') if isinstance(res, dict) else None) or man_bulk
+                        if partial_ok:
+                            now = datetime.now().isoformat()
+                            for m in partial_ok:
+                                m['last_downloaded'] = now
+                                m['update_available'] = False
+                            self._save_profile()
+                            done.extend(partial_ok)
+                            self._emit('tree_dirty')
+                        failed += len(partial_fail)
+                        self.log(f'ОШИБКА: не удалось поставить часть паков ({reason or "неполная установка"})')
+                    else:
+                        now = datetime.now().isoformat()
+                        for m in man_bulk:
+                            m['last_downloaded'] = now
+                            m['update_available'] = False
+                        self._save_profile()
+                        done.extend(man_bulk)
+                        self._emit('tree_dirty')
                 except core.OperationCancelled:
                     raise
                 except Exception as e:
+                    for m, old_dl, old_upd in saved_fields:
+                        m['last_downloaded'] = old_dl
+                        m['update_available'] = old_upd
+                    failed += len(man_bulk)
                     self.log(f'ОШИБКА: не удалось поставить несколько паков разом ({e})')
                 bulk = [m for m in bulk if m not in man_bulk]
             for m in bulk:                        # zip / одиночная запись — обычной логикой
                 if self.should_cancel():
                     raise core.OperationCancelled()
-                self.log(f'=== {m.get("name", "?")} ===')
+                label = m.get('name') or m.get('id') or '?'
+                self.log(f'=== {label} ===')
+                old_dl = m.get('last_downloaded')
+                old_upd = m.get('update_available')
                 try:
-                    self._install_one(m, mods_dir, tok)
+                    res = self._install_one(m, mods_dir, tok)
+                    ok, reason = self._install_result_ok(res)
+                    if not ok:
+                        failed += 1
+                        if reason:
+                            self.log(f'ОШИБКА {label}: {reason}')
+                        continue
                     m['last_downloaded'] = datetime.now().isoformat()
                     m['update_available'] = False
-                    done.append(m)
                     self._save_profile()
+                    done.append(m)
                     self._emit('tree_dirty')
                 except core.OperationCancelled:
                     raise
                 except Exception as e:
-                    self.log(f'ОШИБКА {m.get("name", "?")}: {e}')
+                    m['last_downloaded'] = old_dl
+                    m['update_available'] = old_upd
+                    failed += 1
+                    self.log(f'ОШИБКА {label}: {e}')
             if plan and plan.get('order'):        # каталожные моды + зависимости
                 ov_index = self._overlay_plan(plan)   # наложить форки на каждый мод плана
                 if ov_index is not None:
@@ -4211,40 +4780,80 @@ class Api:
                     index = core.load_chunk_index(url=idx_url, repo=repo, token=tok)
                 # + паки исправлений сборки по пути — как при установке сборки целиком
                 for mid, d in list(plan['mods'].items()):
-                    plan['mods'][mid], _owners = self._with_camp_fixes(d, d.get('source'))
+                    plan['mods'][mid], _owners = self._with_camp_fixes(d, d.get('source'), strict=True)
                 self._pack_ctx = 'набор модов'
-                core.install_set(plan, mods_dir, index, token=tok, log=self.log,
-                                 vlog=self.vlog,
-                                 tmp_dir=self._download_dir(), should_cancel=self.should_cancel,
-                                 part_cb=self._part_progress, byte_cb=self._byte_progress)
+                results = core.install_set(plan, mods_dir, index, token=tok, log=self.log,
+                                           vlog=self.vlog,
+                                           tmp_dir=self._download_dir(), should_cancel=self.should_cancel,
+                                           part_cb=self._part_progress, byte_cb=self._byte_progress)
+                results = results if isinstance(results, dict) else {}
+                ok_mids, bad_mids = set(), set()
+                for mid in plan['order']:
+                    st = results.get(mid)
+                    miss = (st or {}).get('missing', 0) if isinstance(st, dict) else 0
+                    if miss:
+                        bad_mids.add(mid)
+                        self.log(f'ОШИБКА {mid}: не найдено на сервере файлов — {miss}')
+                    else:
+                        ok_mids.add(mid)
                 now = datetime.now().isoformat()
+                matched_bad = set()
                 for m in self.profile.get('mods', []):
                     mid = m.get('id') or m.get('mod')
-                    if mid and mid in plan['mods']:
-                        m['installed_version'] = plan['mods'][mid].get('version')
-                        m['last_downloaded'] = now
-                        m['update_available'] = False
-                        done.append(m)
-                self.log(f'Моды набора установлены: {len(plan["order"])} '
-                         f'{core.plural_mods(len(plan["order"]))} (вместе с нужными им).')
+                    if not mid or mid not in plan['mods']:
+                        continue
+                    if mid in bad_mids:
+                        matched_bad.add(mid)
+                        failed += 1
+                        continue
+                    m['installed_version'] = plan['mods'][mid].get('version')
+                    m['last_downloaded'] = now
+                    m['update_available'] = False
+                    done.append(m)
+                # Неудавшиеся зависимости (не в profile['mods'], но в plan['order']) тоже считаем сбоем
+                failed += len(bad_mids - matched_bad)
+                if ok_mids:
+                    self.log(f'Моды набора установлены: {len(ok_mids)} '
+                             f'{core.plural_mods(len(ok_mids))} (вместе с нужными им).')
+            if plan and plan.get('missing_requested'):
+                miss_req = plan['missing_requested']
+                failed += len(miss_req)
+                self.log('ОШИБКА: выбранные моды отсутствуют в каталоге: ' + ', '.join(miss_req))
             self._addons_after_install(mods_dir, tok, done, plan)
-            self.log('Установка закончена.')
-            self._finish_set('Готово', done)
+            if failed and not done:
+                self.log(f'Установка не удалась: ошибок — {failed}.')
+                status, error = 'Ошибка', True
+            elif failed:
+                self.log(f'Установка завершена с ошибками: установлено {len(done)}, ошибок — {failed}.')
+                status, error = 'Завершено с ошибками', True
+            else:
+                self.log('Установка закончена.')
+                status, error = 'Готово', False
         except core.OperationCancelled:
             self.log('Установка отменена.')
-            self._finish_set('Отменено', done)
+            status, error = 'Отменено', False
         except Exception as e:
             self.log(f'ОШИБКА установки: {e}')
-            self._finish_set('Ошибка', done)
+            status, error = 'Ошибка', True
+        self._finish_set(status, done, error=error)
 
-    def _finish_set(self, status, done=None):
-        if done:
-            done_ids = {id(m) for m in done}
-            self.profile['mods'] = [m for m in self.profile.get('mods', [])
-                                    if id(m) not in done_ids]
-            self._save_profile()
-        self.busy = False
-        self._emit('op_end', {'status': status})
+    def _finish_set(self, status, done=None, error=False):
+        old_mods = list(self.profile.get('mods', []))
+        try:
+            if done:
+                done_ids = {id(m) for m in done}
+                self.profile['mods'] = [m for m in old_mods if id(m) not in done_ids]
+                self._save_profile()
+        except Exception as e:
+            self.profile['mods'] = old_mods
+            self.log(f'ОШИБКА сохранения профиля после установки: {e}')
+            status, error = 'Ошибка', True
+        finally:
+            self.busy = False
+        payload = {'status': status}
+        if error or status == 'Ошибка':
+            payload['error'] = True
+        self._emit('op_end', payload)
         self._emit('tree_dirty')
 
     # ───────── добавление мода в сборку ─────────
@@ -4490,48 +5099,56 @@ class Api:
     def start_merge(self, iids):
         if self.busy:
             return {'ok': False, 'error': 'Уже идёт операция.'}
+        gp_before = (self.profile.get('game_path') or '').strip()
         err = self._require_game()
         if err:
             return {'ok': False, 'error': err}
-        targets, skipped, frozen = [], 0, 0
-        managed = universe_mercs.managed(self._mods_dir())
-        author_selected = False
-        for iid in iids:
-            mid = iid[2:] if iid.startswith('d:') else iid.partition('#')[2]
-            if iid[1:].isdigit() and int(iid[1:]) >= len(self.profile['mods']):
-                skipped += 1
-                continue
-            if iid.startswith('p') and iid[1:].isdigit():
-                record = self.profile['mods'][int(iid[1:])]
-                mid = record.get('id') or record.get('mod')
-            if (mid or '').split('@')[0] in managed:
-                author_selected = True
-                continue
-            if iid.startswith('d:'):
-                if self._is_frozen(iid[2:]):
-                    frozen += 1; continue      # 🔒 «не обновлять» — не трогаем
-                targets.append(('disk', iid[2:]))
-            elif iid[1:].isdigit() and self.profile['mods'][int(iid[1:])].get('type') == 'desc':
-                i = int(iid[1:])
-                if self._is_frozen(self.profile['mods'][i].get('id')):
-                    frozen += 1; continue
-                targets.append(('profile', i))
-            else:
-                skipped += 1
-        if author_selected:
-            if any(self._is_frozen(mid) for mid in managed):
-                frozen += 1
-            else:
-                targets.insert(0, ('mercs', self._mods_dir()))
-        if not targets and frozen:
-            return {'ok': False, 'error':
-                    'Все выбранные моды помечены 🔒 «не обновлять». Снимите пометку '
-                    '(ПКМ по строке), если хотите их обновить.'}
-        if not targets:
-            return {'ok': False, 'error':
-                    'Выберите мод из профиля (добавленный из каталога/по ссылке) '
-                    'или мод из «Установлено в игре». Паки/сборки обновляются кнопкой «Установить».'}
-        self.busy = True
+        with self._lock():
+            if self.busy:
+                return {'ok': False, 'error': 'Уже идёт операция.'}
+            if (self.profile.get('game_path') or '').strip() != gp_before:
+                err = self._require_game()
+                if err:
+                    return {'ok': False, 'error': err}
+            targets, skipped, frozen = [], 0, 0
+            managed = universe_mercs.managed(self._mods_dir())
+            author_selected = False
+            for iid in iids:
+                mid = iid[2:] if iid.startswith('d:') else iid.partition('#')[2]
+                if iid[1:].isdigit() and int(iid[1:]) >= len(self.profile['mods']):
+                    skipped += 1
+                    continue
+                if iid.startswith('p') and iid[1:].isdigit():
+                    record = self.profile['mods'][int(iid[1:])]
+                    mid = record.get('id') or record.get('mod')
+                if (mid or '').split('@')[0] in managed:
+                    author_selected = True
+                    continue
+                if iid.startswith('d:'):
+                    if self._is_frozen(iid[2:]):
+                        frozen += 1; continue      # 🔒 «не обновлять» — не трогаем
+                    targets.append(('disk', iid[2:]))
+                elif iid[1:].isdigit() and self.profile['mods'][int(iid[1:])].get('type') == 'desc':
+                    i = int(iid[1:])
+                    if self._is_frozen(self.profile['mods'][i].get('id')):
+                        frozen += 1; continue
+                    targets.append(('profile', i))
+                else:
+                    skipped += 1
+            if author_selected:
+                if any(self._is_frozen(mid) for mid in managed):
+                    frozen += 1
+                else:
+                    targets.insert(0, ('mercs', self._mods_dir()))
+            if not targets and frozen:
+                return {'ok': False, 'error':
+                        'Все выбранные моды помечены 🔒 «не обновлять». Снимите пометку '
+                        '(ПКМ по строке), если хотите их обновить.'}
+            if not targets:
+                return {'ok': False, 'error':
+                        'Выберите мод из профиля (добавленный из каталога/по ссылке) '
+                        'или мод из «Установлено в игре». Паки/сборки обновляются кнопкой «Установить».'}
+            self.busy = True
         self._cancel.clear()
         self._merge_queue = targets
         self._merge_remember = {}          # запомненные решения конфликтов (status -> code)
@@ -4553,11 +5170,9 @@ class Api:
         threading.Thread(target=self._merge_next, daemon=True).start()
         return {'ok': True}
 
-    def _merge_next(self):
-        if self.should_cancel():
-            self._merge_queue = []
-            self._merge_cancelled = True
-        if not getattr(self, '_merge_queue', None):
+    def _finish_merge_series(self):
+        status = 'Готово'
+        try:
             self._log_merge_summary()      # итог в журнале: сколько модов какой сборки
             self._emit_silent_summary()    # тост-итог по тихо применённым модам
             # итог серии — честный: до 0.28.0 здесь всегда было «Готово», даже если
@@ -4571,31 +5186,51 @@ class Api:
                          f'отметка «⬆ обновление» у них осталась.')
             else:
                 status = 'Готово'
+        finally:
             self._merge_failed, self._merge_cancelled = [], False
             self.busy = False
-            self._emit('op_end', {'status': status})
+            payload = {'status': status}
+            if status == 'Ошибка':
+                payload['error'] = True
+            self._emit('op_end', payload)
             self._emit('tree_dirty')
-            return
-        kind, ref = self._merge_queue.pop(0)
-        if kind == 'mercs':
-            try:
-                if ref != self._mods_dir() or not universe_mercs.managed(ref):
-                    raise ValueError(universe_mercs.INVALID)
-                self._apply_mercs(ref)
-                self._merge_applied.setdefault('Universe Mercs', []).append('Universe Mercs')
-            except core.OperationCancelled:
-                self._merge_cancelled = True
-                self._merge_queue.clear()
-            except Exception as exc:
-                self.log(f'Universe Mercs: {exc}')
-                self._merge_failed_add('Universe Mercs')
-            self._merge_next()
-        elif kind == 'profile':
-            self._plan_merge_profile(ref)
-        else:
-            self._plan_merge_disk(ref)
 
-    def _emit_plan_or_skip(self, target, desc, plan, index):
+    def _merge_next(self):
+        try:
+            while True:
+                if self.should_cancel():
+                    self._merge_queue = []
+                    self._merge_cancelled = True
+                if not getattr(self, '_merge_queue', None):
+                    self._finish_merge_series()
+                    return
+                kind, ref = self._merge_queue.pop(0)
+                if kind == 'mercs':
+                    try:
+                        if ref != self._mods_dir() or not universe_mercs.managed(ref):
+                            raise ValueError(universe_mercs.INVALID)
+                        self._apply_mercs(ref)
+                        self._merge_applied.setdefault('Universe Mercs', []).append('Universe Mercs')
+                    except core.OperationCancelled:
+                        self._merge_cancelled = True
+                        self._merge_queue.clear()
+                    except Exception as exc:
+                        self.log(f'Universe Mercs: {exc}')
+                        self._merge_failed_add('Universe Mercs')
+                    continue
+                elif kind == 'profile':
+                    cont = self._plan_merge_profile(ref, _from_loop=True)
+                else:
+                    cont = self._plan_merge_disk(ref, _from_loop=True)
+                if not cont:
+                    return
+        except Exception as exc:
+            self.log(f'ОШИБКА очереди обновления: {exc}')
+            self._merge_queue = []
+            self._merge_failed_add('?')
+            self._finish_merge_series()
+
+    def _emit_plan_or_skip(self, target, desc, plan, index, _from_loop=False):
         s = plan['summary']
         actionable = (sum(s.get(k, 0) for k in
                           ('add', 'update', 'automerge', 'deleted_clean'))
@@ -4608,8 +5243,10 @@ class Api:
             if upd_mid:
                 self._updates.pop(upd_mid, None)
                 self._emit('tree_dirty')
+            if _from_loop:
+                return True
             self._merge_next()
-            return
+            return False
         self._pending_merge = {'target': target, 'desc': desc, 'plan': plan, 'index': index}
         # «Запомнить решения до конца обновления»: если все конфликты этого мода
         # покрыты ранее запомненными решениями (по типу конфликта) — применяем без
@@ -4622,7 +5259,7 @@ class Api:
             self._pending_merge = None
             threading.Thread(target=self._apply_merge_worker, args=(pm, auto),
                              daemon=True).start()
-            return
+            return False
         # Тихий режим (по умолчанию): бесконфликтный апдейт применяем БЕЗ окна — все
         # действия автоматические и безопасные, спрашивать нечего. Окно всплывает только
         # при конфликтах, либо если игрок включил «всегда показывать план».
@@ -4634,8 +5271,9 @@ class Api:
             # в итоговый тост «обновлён» мод попадёт только после удачного применения
             threading.Thread(target=self._apply_merge_worker, args=(pm, {}, True),
                              daemon=True).start()
-            return
+            return False
         self._emit('merge_plan', self._serialize_plan(plan))
+        return False
 
     def _log_merge_summary(self):
         """Итог серии обновлений в журнале — по сборкам, с именами модов в подробном.
@@ -4665,11 +5303,14 @@ class Api:
             u = ups[0]; s = u['summary']
             repl = s.get('update', 0) + s.get('automerge', 0)
             kept = s.get('player_only', 0)
+            deleted = u.get('deleted', s.get('deleted_clean', 0))
             parts = []
             if repl:
                 parts.append(f'обновлено {repl} {_plF(repl)}')
             if s.get('add', 0):
                 parts.append(f'добавлено {s["add"]} {_plF(s["add"])}')
+            if deleted:
+                parts.append(f'удалено {deleted} {_plF(deleted)}')
             if kept:
                 parts.append('ваши правки сохранены')
             detail = ' · '.join(parts) or 'без изменений файлов'
@@ -4684,15 +5325,21 @@ class Api:
     def _remembered_decisions(self, plan):
         """Если игрок выбрал «Запомнить» (self._merge_remember_on) — применяем все
         следующие моды БЕЗ диалога: конфликты решаются запомненным выбором по типу,
-        а не покрытые типы — дефолтом; add/update и так авто. Иначе (None) — диалог."""
+        а не покрытые типы — дефолтом; add/update и так авто. Иначе (None) — диалог.
+        При повреждённом снимке (snapshot_corrupt) автоприменение отключаем — игрок
+        должен явно подтвердить выбор."""
+        if plan.get('snapshot_corrupt'):
+            return None
         if not getattr(self, '_merge_remember_on', False):
             return None
         rem = getattr(self, '_merge_remember', {})
         has_snap = plan.get('has_snapshot', True)
+        snap_corrupt = bool(plan.get('snapshot_corrupt', False))
         dec = {}
         for r in plan['actions']:
             if r['status'] in CONFLICT_OPTIONS:
-                dec[r['relpath']] = rem.get(r['status']) or core.default_decision(r['status'], has_snap)
+                dec[r['relpath']] = (rem.get(r['status'])
+                                     or core.default_decision(r['status'], has_snap, snap_corrupt))
         return dec
 
     def _serialize_plan(self, plan):
@@ -4700,6 +5347,8 @@ class Api:
         for r in plan['actions']:
             groups.setdefault(r['status'], []).append(core.install_relpath(r['relpath']))
         conflicts = []
+        has_snap = plan.get('has_snapshot', True)
+        snap_corrupt = bool(plan.get('snapshot_corrupt', False))
         for r in plan['actions']:
             if r['status'] in CONFLICT_OPTIONS:
                 conflicts.append({
@@ -4707,11 +5356,12 @@ class Api:
                     'display': core.install_relpath(r['relpath']),
                     'status': r['status'],
                     'options': [{'label': l, 'code': c} for l, c in CONFLICT_OPTIONS[r['status']]],
-                    'default': core.default_decision(r['status'], plan.get('has_snapshot', True)),
+                    'default': core.default_decision(r['status'], has_snap, snap_corrupt),
                 })
         return {
             'id': plan.get('id'), 'version_old': plan.get('version_old'),
             'version_new': plan.get('version_new'), 'summary': plan['summary'],
+            'snapshot_corrupt': snap_corrupt,
             'groups': groups, 'labels': STATUS_LABELS, 'conflicts': conflicts,
         }
 
@@ -4730,20 +5380,24 @@ class Api:
             self.log('Не удалось получить описание мода — похоже, его нет в каталоге.')
             return None
         if not m.get('url'):           # + паки исправлений сборки, как при установке сборки
-            desc, _owners = self._with_camp_fixes(desc, desc.get('source'))
-        snap = core.load_install_snapshot(mods_dir, desc.get('id'))
-        if snap is None:
+            desc, _owners = self._with_camp_fixes(desc, desc.get('source'), strict=True)
+        snap, snap_err = core.load_install_snapshot_status(mods_dir, desc.get('id'))
+        if snap is None and not snap_err:
             self.log('Лаунчер этот мод не ставил, поэтому не знает, что в нём ваше, а что '
                      'авторское. Установите его лаунчером один раз — дальше будет обновляться.')
             return None
-        desc, index = self._overlay_theirs(desc, desc.get('source'), allow=not m.get('url'))
+        if snap_err:
+            self.log(f'⚠ {desc.get("id")}: снимок установки повреждён ({snap_err}) — '
+                     f'проверьте конфликты при обновлении.')
+        desc, index = self._overlay_theirs(desc, desc.get('source'), allow=not m.get('url'), strict=True)
         plan = core.plan_update_merge(desc, mods_dir, index, token=tok, log=self.log,
-                                      snapshot=snap, tmp_dir=self._download_dir(),
+                                      snapshot=snap, snapshot_corrupt=bool(snap_err),
+                                      tmp_dir=self._download_dir(),
                                       progress_cb=self._progress,
                                       should_cancel=self.should_cancel)
         return desc, plan, index
 
-    def _plan_merge_profile(self, i):
+    def _plan_merge_profile(self, i, _from_loop=False):
         m = self.profile['mods'][i]
         self.log(f'=== Обновляю мод: {m.get("name", m.get("id", "?"))} ===')
         try:
@@ -4751,17 +5405,24 @@ class Api:
         except core.OperationCancelled:
             self.log('Подготовка обновления отменена.')
             self._merge_cancelled = True
-            self._merge_next(); return
+            if _from_loop:
+                return True
+            self._merge_next(); return False
         except Exception as e:
             self.log(f'ОШИБКА при подготовке обновления: {e}')
             self._merge_failed_add(m.get('id') or m.get('name'))
-            self._merge_next(); return
+            if _from_loop:
+                return True
+            self._merge_next(); return False
         if res is None:
-            self._merge_next(); return
+            self._merge_failed_add(m.get('id') or m.get('name'))
+            if _from_loop:
+                return True
+            self._merge_next(); return False
         desc, plan, index = res
-        self._emit_plan_or_skip(('profile', i), desc, plan, index)
+        return self._emit_plan_or_skip(('profile', i), desc, plan, index, _from_loop=_from_loop)
 
-    def _full_variant_descriptor(self, key, cat, repo, tok, source=None):
+    def _full_variant_descriptor(self, key, cat, repo, tok, source=None, strict=False):
         """Полный дескриптор варианта: НАБОР ФАЙЛОВ = слияние ВСЕХ источников его сборки
         (base-installer + *_fixes), fixes поверх base. Иначе default_source, указывающий
         на куцый *_fixes-пак (напр. 5 файлов из 54), даёт неполный «theirs» — и апдейт
@@ -4774,8 +5435,10 @@ class Api:
         srcs = [v['source'] for v in ent.get('variants', [])
                 if (v.get('source') or '').split('/')[0] == camp] if camp else []
         try:
-            packs = self._get_packs(tok)
+            packs = self._get_packs_strict(tok) if strict else self._get_packs(tok)
         except Exception:
+            if strict:
+                raise
             packs = {}
         # явно выбранная версия — только её пак, как у установки сборки и проверки обновлений
         only = self._pinned_sources(packs).get(key.split('@', 1)[0])
@@ -4786,25 +5449,23 @@ class Api:
             d = core.descriptor_for({'id': key, 'source': one}, cat, repo, tok)
             own = {rp: one for rp in core.desc_files_flat(d)} if d else {}
             # + паки исправлений сборки по пути — как при установке сборки целиком
-            d, self._last_variant_sources = self._with_camp_fixes(d, one, own)
+            d, self._last_variant_sources = self._with_camp_fixes(d, one, own, strict=strict)
             return d
-        # Слияние — как у установки сборки (core.reconstruct_multi) и проверки обновлений
-        # (_merged_camp_files): одно место на диске — один файл; паки по (ранг, load_order),
-        # более поздний перекрывает, пак исправлений — не поверх более нового файла чужого
-        # пака (core.fix_overrides). Раньше описи сливались по ключу описи, и копии одного
-        # места из разных паков ({app}/Mods/… и Community Mods_unpacked/Mods/…) оставались
-        # обе, а план обновления брал более новую по дате — правило для копий ВНУТРИ пака.
-        # После установки сборки «Обновить» меняло файлы у 10 модов (сверка sr-lab 25.10.2026:
-        # DrKlesMod 95, ZelDomiks 9, ModuleInfo.txt и Lang.dat у остальных).
         srcs.sort(key=lambda s: self._install_order(s, packs))   # низший → высший
         pairs = [(s, core.descriptor_for({'id': key, 'source': s}, cat, repo, tok)) for s in srcs]
+        missing_srcs = [s for s, d in pairs if not d]
         pairs = [(s, d) for s, d in pairs if d]
+        if strict and missing_srcs:
+            raise RuntimeError(f'не удалось загрузить описание паков {", ".join(missing_srcs)} для {key}')
         if not pairs:
             self._last_variant_sources = {}
             return None
 
         def place(rp):
-            return core.install_relpath(rp).replace('\\', '/').lower()
+            where, rel = core.install_route(rp)
+            if where is None or rel is None:
+                return None
+            return rel.replace('\\', '/').lower()
         won = {}                                  # место -> (источник, relpath, dev-дата)
         for s, d in pairs:
             p = packs.get(s) or {}
@@ -4813,10 +5474,13 @@ class Api:
             mine = {}                             # две копии в одном паке — по copy_rank
             for kind in ('code', 'assets'):
                 for rp, meta in (d.get('files', {}).get(kind) or {}).items():
-                    cur = mine.get(place(rp))
+                    pl = place(rp)
+                    if pl is None:
+                        continue
+                    cur = mine.get(pl)
                     if cur is None or (core.copy_rank(rp, meta.get('mtime'))
                                        > core.copy_rank(cur[0], cur[1])):
-                        mine[place(rp)] = (rp, meta.get('mtime'))
+                        mine[pl] = (rp, meta.get('mtime'))
             for pl, (rp, mt) in mine.items():
                 old = won.get(pl)
                 if old and fix and not core.fix_overrides(parent, mt, old[0], old[2]):
@@ -4834,7 +5498,7 @@ class Api:
         # + паки исправлений сборки на своём ранге: свёрнутое агрегатором исправление
         # живёт в дескрипторе родителя (reflection_installer, 130) и проигрывало копии мода
         # из community_mods (150), а установка сборки кладёт его поверх (RefGeorgia)
-        merged, self._last_variant_sources = self._with_camp_fixes(merged, src, fsrc)
+        merged, self._last_variant_sources = self._with_camp_fixes(merged, src, fsrc, strict=strict)
         return merged
 
     def _resolve_disk_update(self, mid):
@@ -4844,17 +5508,11 @@ class Api:
         repo, tok = self._repo(), self._token()
         mods_dir = self._mods_dir()
         if True:
-            # через _catalog_for → тот же кэш, что читают _camp_variant_entry/_variant_keys.
-            # Иначе при пустом self._catalog_cache (мёрж без предварительной проверки) подбор
-            # Pol/Shu-варианта молча проваливался в default базового id (original).
             cat = self._catalog_for(repo, tok)
             try:
                 ib = core.detect_installed_base(mods_dir)
             except Exception:
                 ib = None
-            # целевая сборка = тот же, что выбрал детект (ups[mid]['camp']); иначе первый в
-            # порядке проверки, где мод есть; иначе — определённая база. Обновляем мод по
-            # ЭТОМУ сборке (как при проверке), а не по случайному лучшему совпадению.
             bid = mid.split('@', 1)[0]
             allowed = set()
             for k, e in cat.items():
@@ -4865,7 +5523,6 @@ class Api:
                 or (ib['camp'] if ib else None)
             prefer = tcamp
             desc = info = None
-            # выбор варианта игроком (переключатель Pol/Shu) — ставим ИМЕННО его
             choice = (self.profile.get('variants') or {}).get(mid.split('@', 1)[0])
             if choice:
                 base_k, src = self._variant_ref(choice)   # реальный ключ или '<base>#<source>'
@@ -4875,7 +5532,7 @@ class Api:
                              f'{camp_title(src.split("/")[0])}, пак {src.split("/")[-1]}.')
                     self.vlog(f'Файлы беру из пака {src}; в каталоге эта версия '
                               f'записана как {base_k}.')
-                    d = self._full_variant_descriptor(base_k, cat, repo, tok, source=src)
+                    d = self._full_variant_descriptor(base_k, cat, repo, tok, source=src, strict=True)
                     if d:
                         d = dict(d); d['id'] = base_k
                         desc, info = d, {'source': src}
@@ -4883,15 +5540,13 @@ class Api:
                         self.log('Описания выбранной версии на сервере нет — '
                                  'подбираю по файлам, которые уже стоят в игре.')
             if not desc and tcamp:
-                # целевая сборка известен из порядка проверки — берём его вариант (полный
-                # набор base+fixes сборки), а не подбор по лучшему совпадению среди всех
                 kv = self._camp_variant_entry(mid, tcamp)
                 if kv:
                     key, ent = kv
                     src = next((v['source'] for v in ent.get('variants', [])
                                 if (v.get('source') or '').split('/')[0] == tcamp),
                                ent.get('default_source'))
-                    d = self._full_variant_descriptor(key, cat, repo, tok, source=src)
+                    d = self._full_variant_descriptor(key, cat, repo, tok, source=src, strict=True)
                     if d and d.get('files'):
                         d = dict(d); d['id'] = key
                         desc, info = d, {'source': src}
@@ -4905,10 +5560,8 @@ class Api:
                                                     prefer_camp=prefer, log=self.log,
                                                     should_cancel=self.should_cancel)
                 if desc:
-                    # подобран лучший ОДИН источник по совпадению; расширяем до полного
-                    # набора сборки (base+fixes), иначе *_fixes-выбор снёс бы файлы
                     full = self._full_variant_descriptor(desc.get('id'), cat, repo, tok,
-                                                         source=info.get('source'))
+                                                         source=info.get('source'), strict=True)
                     if full and full.get('files'):
                         full = dict(full); full['id'] = desc.get('id')
                         desc = full
@@ -4926,39 +5579,40 @@ class Api:
             if not desc:
                 self.log(f'Мода {mid} нет в каталоге — обновлять его лаунчеру нечем.')
                 return None
-            snap = core.load_install_snapshot(mods_dir, mid)
-            # Наложение форков — по КАТАЛОЖНОМУ ключу варианта (desc['id'], напр.
-            # ShusRangers/ShuPirates@PolPirates), ДО нормализации id к дисковой папке-mid.
-            # Иначе у Pol/Shu-модов ключ mid=ShusRangers/ShuPirates ведёт в _overlay к
-            # ДЕФОЛТНОМУ варианту базового id (original/original_fixes) — теряется и redux-
-            # набор, и сам форк (мод «худеет» до 2 файлов, детект→удалить 9). См. _overlay.
-            desc, index = self._overlay_theirs(desc, info.get('source'))
-            # дисковая папка mid — стабильная идентичность мода: снимок/детект ключуются по
-            # mid (папке), а не по id варианта — иначе снимок не находится.
+            snap, snap_err = core.load_install_snapshot_status(mods_dir, mid)
+            desc, index = self._overlay_theirs(desc, info.get('source'), strict=True)
             if desc.get('id') != mid:
                 desc = dict(desc); desc['id'] = mid
             plan = core.plan_update_merge(desc, mods_dir, index, token=tok, log=self.log,
-                                          snapshot=snap, tmp_dir=self._download_dir(),
+                                          snapshot=snap, snapshot_corrupt=bool(snap_err),
+                                          tmp_dir=self._download_dir(),
                                           progress_cb=self._progress,
                                           should_cancel=self.should_cancel)
         return desc, plan, index
 
-    def _plan_merge_disk(self, mid):
+    def _plan_merge_disk(self, mid, _from_loop=False):
         self.log(f'=== Обновляю мод: {mid} ===')
         try:
             res = self._resolve_disk_update(mid)
         except core.OperationCancelled:
             self.log('Подготовка обновления отменена.')
             self._merge_cancelled = True
-            self._merge_next(); return
+            if _from_loop:
+                return True
+            self._merge_next(); return False
         except Exception as e:
             self.log(f'ОШИБКА при подготовке обновления: {e}')
             self._merge_failed_add(mid)
-            self._merge_next(); return
+            if _from_loop:
+                return True
+            self._merge_next(); return False
         if res is None:
-            self._merge_next(); return
+            self._merge_failed_add(mid)
+            if _from_loop:
+                return True
+            self._merge_next(); return False
         desc, plan, index = res
-        self._emit_plan_or_skip(('disk', mid), desc, plan, index)
+        return self._emit_plan_or_skip(('disk', mid), desc, plan, index, _from_loop=_from_loop)
 
     # ───────── предпросмотр плана обновления (read-only, из ПКМ) ─────────
     def preview_update_plan(self, iid):
@@ -5038,7 +5692,7 @@ class Api:
         repo = src['repo']
         if repo not in cache:
             try:
-                cache[repo] = core.unit_remote_updated(repo, src.get('token'))
+                cache[repo] = core.unit_remote_updated(repo, None, src.get('token'))
             except Exception:
                 cache[repo] = None
         return cache[repo]
@@ -5144,9 +5798,11 @@ class Api:
             self._merge_remember_on = True
             self._merge_remember = getattr(self, '_merge_remember', {})
             has_snap = pm['plan'].get('has_snapshot', True)
+            snap_corrupt = bool(pm['plan'].get('snapshot_corrupt', False))
             for r in pm['plan']['actions']:
                 if r['status'] in CONFLICT_OPTIONS:
-                    code = decisions.get(r['relpath']) or core.default_decision(r['status'], has_snap)
+                    code = (decisions.get(r['relpath'])
+                            or core.default_decision(r['status'], has_snap, snap_corrupt))
                     if code:
                         self._merge_remember[r['status']] = code
         threading.Thread(target=self._apply_merge_worker, args=(pm, decisions),
@@ -5199,70 +5855,104 @@ class Api:
         «⬆», в тихом режиме — тост «обновлён») только если применение прошло без ошибки и
         ни один файл не пропущен; иначе он остаётся в обновлениях, а итог серии — «Ошибка»
         или «Отменено» (_merge_next)."""
-        mods_dir = self._mods_dir()
-        desc, plan, index, target = pm['desc'], pm['plan'], pm['index'], pm['target']
-        mid_now = (desc or {}).get('id') or plan.get('id') or ''
-        self._pack_ctx = f'обновление: {mid_now}'
-        self._dl_bytes = 0
+        mid_now = ''
         try:
-            stats = core.apply_update_plan(desc, plan, decisions, mods_dir, index,
-                                           token=self._token(), log=self.log,
-                                           tmp_dir=self._download_dir(), progress_cb=self._progress,
-                                           should_cancel=self.should_cancel,
-                                           byte_cb=self._byte_progress,
-                                           part_cb=self._part_progress,
-                                           chunk_cb=self._chunk_progress)
-        except core.OperationCancelled:
-            self.log('Применение отменено (часть файлов могла записаться).')
-            self._merge_cancelled = True
-            self._merge_next()
-            return
-        except Exception as e:
-            self.log(f'ОШИБКА применения: {e}')
-            self._merge_failed_add(mid_now)
-            self._merge_next()
-            return
-        self.vlog(f'{mid_now} — по файлам: {self._stats_phrase(stats, full=True)}.')
-        if isinstance(stats, dict) and stats.get('skipped'):
-            # часть файлов не записана (их нет на сервере раздачи): мод НЕ обновлён — пусть
-            # «⬆» остаётся и версия в профиле прежняя, иначе пометка снимется до
-            # следующей проверки, а файлы так и останутся старыми
-            self.log(f'⚠ {mid_now}: обновлён не полностью — {self._stats_phrase(stats)}. '
-                     f'Отметка «⬆ обновление» остаётся: повторите обновление позже.')
-            self._merge_failed_add(mid_now)
+            mods_dir = self._ensure_mods_dir()
+            desc, plan, index, target = pm['desc'], pm['plan'], pm['index'], pm['target']
+            mid_now = (desc or {}).get('id') or plan.get('id') or ''
+            self._pack_ctx = f'обновление: {mid_now}'
+            self._dl_bytes = 0
+            try:
+                stats = core.apply_update_plan(desc, plan, decisions, mods_dir, index,
+                                               token=self._token(), log=self.log,
+                                               tmp_dir=self._download_dir(), progress_cb=self._progress,
+                                               should_cancel=self.should_cancel,
+                                               byte_cb=self._byte_progress,
+                                               part_cb=self._part_progress,
+                                               chunk_cb=self._chunk_progress)
+            except core.OperationCancelled:
+                self.log('Применение отменено (часть файлов могла записаться).')
+                self._merge_cancelled = True
+                return
+            except Exception as e:
+                self.log(f'ОШИБКА применения: {e}')
+                self._merge_failed_add(mid_now)
+                return
+            self.vlog(f'{mid_now} — по файлам: {self._stats_phrase(stats, full=True)}.')
+            if isinstance(stats, dict) and stats.get('skipped'):
+                # часть файлов не записана (их нет на сервере раздачи): мод НЕ обновлён — пусть
+                # «⬆» остаётся и версия в профиле прежняя, иначе пометка снимется до
+                # следующей проверки, а файлы так и останутся старыми
+                self.log(f'⚠ {mid_now}: обновлён не полностью — {self._stats_phrase(stats)}. '
+                         f'Отметка «⬆ обновление» остаётся: повторите обновление позже.')
+                self._merge_failed_add(mid_now)
+                self._emit('tree_dirty')
+                return
+            # Для записи профиля сохраняем профиль ДО переноса в _merge_applied и снятия
+            # _updates: если запись профиля не удалась, откатываем поля в памяти и не
+            # считаем мод одновременно обновлённым и неудавшимся.
+            if target[0] == 'profile':
+                m = self.profile['mods'][target[1]]
+                had_ver = 'installed_version' in m
+                old_ver = m.get('installed_version')
+                had_upd = 'update_available' in m
+                old_upd = m.get('update_available')
+                m['installed_version'] = plan.get('version_new')
+                m['update_available'] = False
+                try:
+                    self._save_profile()
+                except Exception as e:
+                    if had_ver:
+                        m['installed_version'] = old_ver
+                    else:
+                        m.pop('installed_version', None)
+                    if had_upd:
+                        m['update_available'] = old_upd
+                    else:
+                        m.pop('update_available', None)
+                    self.log(f'ОШИБКА сохранения состояния после обновления {mid_now}: {e}')
+                    self._merge_failed_add(mid_now)
+                    self._emit('tree_dirty')
+                    return
+            self.log(f'✔ {mid_now}: {self._stats_phrase(stats)}')
+            upd_mid = target[1] if target[0] == 'disk' else (desc.get('id') if desc else None)
+            if upd_mid:
+                camp = (self._updates.get(upd_mid) or {}).get('camp')
+                if getattr(self, '_merge_applied', None) is None:
+                    self._merge_applied = {}
+                self._merge_applied.setdefault(camp, []).append(upd_mid)
+                self._updates.pop(upd_mid, None)
+            if silent:
+                if getattr(self, '_silent_updates', None) is None:
+                    self._silent_updates = []
+                deleted_n = (stats.get('deleted', 0) if isinstance(stats, dict)
+                             else (plan.get('summary') or {}).get('deleted_clean', 0))
+                self._silent_updates.append({'id': plan.get('id'), 'summary': plan['summary'],
+                                             'deleted': deleted_n,
+                                             'version_new': plan.get('version_new')})
             self._emit('tree_dirty')
+        except Exception as e:
+            self.log(f'ОШИБКА сохранения состояния после обновления {mid_now}: {e}')
+            self._merge_failed_add(mid_now or '?')
+        finally:
             self._merge_next()
-            return
-        self.log(f'✔ {mid_now}: {self._stats_phrase(stats)}')
-        # мод обновлён → снять пометку «⬆ обновление» (строка станет «✅ установлен»)
-        upd_mid = target[1] if target[0] == 'disk' else (desc.get('id') if desc else None)
-        if upd_mid:
-            camp = (self._updates.get(upd_mid) or {}).get('camp')
-            if getattr(self, '_merge_applied', None) is None:
-                self._merge_applied = {}
-            self._merge_applied.setdefault(camp, []).append(upd_mid)
-            self._updates.pop(upd_mid, None)
-        if target[0] == 'profile':
-            m = self.profile['mods'][target[1]]
-            m['installed_version'] = plan.get('version_new')
-            m['update_available'] = False
-            self._save_profile()
-        if silent:
-            if getattr(self, '_silent_updates', None) is None:
-                self._silent_updates = []
-            self._silent_updates.append({'id': plan.get('id'), 'summary': plan['summary'],
-                                         'version_new': plan.get('version_new')})
-        self._emit('tree_dirty')
-        self._merge_next()
 
     # ───────── индексация дисковых модов ─────────
     def reindex(self):
         if self.busy:
             return {'ok': False, 'error': 'Уже идёт операция.'}
+        gp_before = (self.profile.get('game_path') or '').strip()
         err = self._require_game()
         if err:
             return {'ok': False, 'error': err}
-        self.busy = True
+        with self._lock():
+            if self.busy:
+                return {'ok': False, 'error': 'Уже идёт операция.'}
+            if (self.profile.get('game_path') or '').strip() != gp_before:
+                err = self._require_game()
+                if err:
+                    return {'ok': False, 'error': err}
+            self.busy = True
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Индексация'})
@@ -5271,6 +5961,7 @@ class Api:
 
     def _reindex_worker(self):
         mods_dir = self._mods_dir()
+        status, error, dirty = 'Индексация готова', False, False
         try:
             cat = self._catalog_cache
             if not cat:
@@ -5296,17 +5987,21 @@ class Api:
             self.log(f'Готово: в игре {idx["count"]} модов — из каталога {idx["known"]}, '
                      f'незнакомых {idx["unknown"]}. '
                      f'Сборка: {camp_title(base.get("camp"))}.')
-            self.busy = False
-            self._emit('op_end', {'status': 'Индексация готова'})
-            self._emit('tree_dirty')
+            dirty = True
         except core.OperationCancelled:
             self.log('Осмотр папки модов отменён.')
-            self.busy = False
-            self._emit('op_end', {'status': 'Отменено'})
+            status = 'Отменено'
         except Exception as e:
             self.log(f'ОШИБКА при осмотре папки модов: {e}')
+            status, error = 'Ошибка', True
+        finally:
             self.busy = False
-            self._emit('op_end', {'status': 'Ошибка'})
+            payload = {'status': status}
+            if error:
+                payload['error'] = True
+            self._emit('op_end', payload)
+            if dirty:
+                self._emit('tree_dirty')
 
     # ───────── очистка папки Mods ─────────
     def mods_info(self):
@@ -5327,41 +6022,112 @@ class Api:
         return {'ok': True, 'count': removable, 'kept': kept, 'path': str(d)}
 
     def clear_mods(self):
-        if self.busy:
-            return {'ok': False, 'error': 'Уже идёт операция.'}
-        err = self._require_game()
-        if err:
-            return {'ok': False, 'error': err}
-        d = self._mods_dir()
-        self.log('🧹 Очищаю папку модов…')
-        self.vlog(f'Папка модов: {d}')
-        if not d.exists():
-            self.log('Папки с модами нет — очищать нечего.')
-            return {'ok': True, 'removed': 0, 'kept': 0}
-        removed = kept = 0
-        # удаляем снизу вверх (сначала файлы, потом опустевшие папки); базовые моды
-        # игры (BASE_GAME_KEEP) и их родительские папки пропускаем
-        for p in sorted(d.rglob('*'), key=lambda x: len(x.parts), reverse=True):
-            rel = p.relative_to(d).as_posix()
-            if _is_base_game_path(rel):
-                if p.is_file():
-                    kept += 1
-                continue
-            try:
-                if p.is_file():
-                    p.unlink(); removed += 1
-                elif p.is_dir():
-                    p.rmdir()                 # удалится только если опустела
-            except Exception:
-                pass
-        for m in self.profile.get('mods', []):
-            m['last_downloaded'] = None
-        self._save_profile()
-        self.log(f'Готово. Удалено файлов: {removed}'
-                 + (f' (базовые моды игры сохранены: {kept}).' if kept else '.'))
-        self.vlog(f'Очищена папка: {d}')
-        self._emit('tree_dirty')
-        return {'ok': True, 'removed': removed, 'kept': kept}
+        with self._lock():
+            if self.busy:
+                return {'ok': False, 'error': 'Уже идёт операция.'}
+            err = self._require_game()
+            if err:
+                return {'ok': False, 'error': err}
+            d = self._mods_dir()
+            self.log('🧹 Очищаю папку модов…')
+            self.vlog(f'Папка модов: {d}')
+            removed = kept = 0
+            failed_files = []
+            failed_snaps = []
+            if d.exists():
+                # удаляем снизу вверх (сначала файлы, потом опустевшие папки); базовые моды
+                # игры (BASE_GAME_KEEP) и их родительские папки пропускаем
+                for p in sorted(d.rglob('*'), key=lambda x: len(x.parts), reverse=True):
+                    rel = p.relative_to(d).as_posix()
+                    if _is_base_game_path(rel):
+                        if p.is_file():
+                            kept += 1
+                        continue
+                    try:
+                        if p.is_file():
+                            p.unlink()
+                            removed += 1
+                        elif p.is_dir():
+                            p.rmdir()                 # удалится только если опустела
+                    except OSError as e:
+                        if p.is_file():
+                            failed_files.append(rel)
+                            self.vlog(f'⚠ не удалось удалить файл {rel}: {e}')
+            else:
+                self.log('Папки с модами нет — привожу состояние профиля и снимков в соответствие.')
+
+            # Согласовать снимки и индекс с фактическим диском: для уцелевших при отказе
+            # удаления файлов сохраняем их записи в снимке, а остальные снимки убираем.
+            surviving_ci = {r.replace('\\', '/').lower() for r in failed_files}
+            snap_dir = core._snap_dir(d)
+            if snap_dir.is_dir():
+                for sp in list(snap_dir.glob('*.json')):
+                    if sp.name == '_index.json':
+                        try:
+                            sp.unlink()
+                        except OSError as e:
+                            failed_snaps.append(sp.name)
+                            self.vlog(f'⚠ не удалось удалить индекс {sp.name}: {e}')
+                        continue
+                    if surviving_ci:
+                        try:
+                            sdata = json.loads(sp.read_text(encoding='utf-8'))
+                        except OSError as e:
+                            failed_snaps.append(sp.name)
+                            self.vlog(f'⚠ не удалось прочитать снимок {sp.name}: {e}')
+                            continue
+                        except ValueError:
+                            sdata = None
+                        if isinstance(sdata, dict) and isinstance(sdata.get('files'), dict):
+                            kept_entries = {}
+                            for rp, sha in sdata['files'].items():
+                                w, rel = core.install_route(rp)
+                                if w == 'mods' and rel and rel.replace('\\', '/').lower() in surviving_ci:
+                                    kept_entries[rp] = sha
+                            if kept_entries:
+                                if len(kept_entries) != len(sdata['files']):
+                                    sdata = dict(sdata, files=kept_entries)
+                                    try:
+                                        core._atomic_write_text(
+                                            sp, json.dumps(sdata, ensure_ascii=False, indent=2),
+                                            encoding='utf-8')
+                                    except OSError as e:
+                                        failed_snaps.append(sp.name)
+                                        self.vlog(f'⚠ не удалось обновить снимок {sp.name}: {e}')
+                                continue
+                    try:
+                        sp.unlink()
+                    except OSError as e:
+                        failed_snaps.append(sp.name)
+                        self.vlog(f'⚠ не удалось удалить снимок {sp.name}: {e}')
+
+            for m in self.profile.get('mods', []):
+                m['update_available'] = False
+                if not failed_files:
+                    m['last_downloaded'] = None
+            if not failed_files:
+                self.profile.pop('base_files', None)
+                self.profile.pop('installed_base', None)
+                self.profile.pop('addon_files', None)
+            self._reset_game_caches(reload_index=False)
+            self._save_profile()
+            self._emit('tree_dirty')
+            if failed_files or failed_snaps:
+                err_parts = []
+                if failed_files:
+                    err_parts.append(f'не удалось удалить файлов — {len(failed_files)}')
+                if failed_snaps:
+                    err_parts.append(f'не удалось очистить снимков — {len(failed_snaps)}')
+                err_msg = 'Частичная очистка: ' + '; '.join(err_parts) + '.'
+                self.log(f'⚠ {err_msg} Удалено файлов: {removed}.')
+                self.vlog(f'Очищена папка (частично): {d}')
+                return {'ok': False, 'partial': True, 'removed': removed, 'kept': kept,
+                        'failed': len(failed_files), 'failed_files': failed_files,
+                        'failed_snapshots': failed_snaps, 'error': err_msg}
+            self.log(f'Готово. Удалено файлов: {removed}'
+                     + (f' (базовые моды игры сохранены: {kept}).' if kept else '.'))
+            self.vlog(f'Очищена папка: {d}')
+            return {'ok': True, 'removed': removed, 'kept': kept}
 
     # ───────── совместимость (показ) ─────────
     def _registry_issues(self, enabled):
@@ -5390,7 +6156,8 @@ class Api:
         for registry in registries:
             try:
                 rows = core.registry_issues(registry, enabled, self._mods_dir(), self._name_of,
-                                            self.profile.get('active_patches', []))
+                                            self.profile.get('active_patches', []),
+                                            catalog=self._catalog_cache)
             except (KeyError, TypeError, OSError, ValueError, AttributeError) as exc:
                 self.log(f'⚠ Не удалось проверить {path} ({type(exc).__name__})')
                 continue
@@ -5412,13 +6179,15 @@ class Api:
         # одним модом, приезжает без Rangers.exe/DATA/CFG (core.mod_key → '_base' отсеян).
         units = [f'{m["camp"]}/{m["unit"]}' for m in pmods
                  if m.get('type') == 'unit' and m.get('unit') and not m.get('mod')]
-        # базу дают и записи, которых нет в units: «вся сборка» и отдельные базовые файлы
-        extra_base = any(m.get('type') == 'camp'
-                         or (m.get('type') == 'unit' and m.get('mod') == BASE_MOD)
-                         for m in pmods)
-        # моды, набранные поштучно (из каталога или по одному моду пака) — им база нужна,
-        # но сами они её не тянут; без этого «нет базы» на таком профиле молчало
+        # базу дают и записи, которых нет в units: «вся сборка» / «движок» и отдельные базовые файлы
+        extra_base = any(
+            (m.get('type') == 'camp' and (m.get('part') or PART_ALL) in (PART_BASE, PART_ALL))
+            or (m.get('type') == 'unit' and m.get('mod') == BASE_MOD)
+            for m in pmods)
+        # моды, набранные поштучно (из каталога, по одному моду пака или «все моды сборки» без
+        # движка) — им база нужна, но сами они её не тянут; без этого «нет базы» молчало
         loose = any(m.get('type') == 'desc'
+                    or (m.get('type') == 'camp' and (m.get('part') or PART_ALL) == PART_MODS)
                     or (m.get('type') == 'unit' and m.get('mod')
                         and m['mod'] != BASE_MOD)
                     for m in pmods)

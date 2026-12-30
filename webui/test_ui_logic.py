@@ -988,6 +988,963 @@ with TemporaryDirectory() as game:
               merc_api.start_merge(['d:' + mid for mid in mercs.MODS])['ok'])
         check('Для четырёх модов одна загрузка', [('mercs', mods)], merc_api._merge_queue)
 
+print('=== Регрессии аудита 2026-12-30 ===')
+import json
+import tempfile
+# F1230-la-d6-1 (ASTRA-D6-1): сброс _fix_files_cache при обновлении каталога
+a_fix = fresh_api('redux', [])
+a_fix._packs_cache = {
+    'redux/reflection_installer': {'camp': 'redux', 'name': 'reflection_installer', 'tier': 'mod', 'load_order': 10},
+    'redux/reflection_fixes': {'camp': 'redux', 'name': 'reflection_fixes', 'tier': 'fix',
+                               'fix_parent': 'reflection_installer', 'load_order': 20},
+}
+a_fix._get_packs = lambda tok=None: a_fix._packs_cache
+_fix_ver = {'sha': '1' * 64}
+a_fix._unit_raw_files = lambda key: {'Mods/Reflection/RefNisper/CacheData.dat': {'sha256': _fix_ver['sha'], 'mtime': 10}}
+layers_v1 = a_fix._camp_fix_layers('redux', 'Reflection/RefNisper')
+check('ASTRA-D6-1: кэш фиксов загрузил v1', '1' * 64,
+      layers_v1[0][2]['Mods/Reflection/RefNisper/CacheData.dat']['sha256'])
+_fix_ver['sha'] = '2' * 64
+a_fix._invalidate_remote_cache()
+a_fix._packs_cache = {
+    'redux/reflection_installer': {'camp': 'redux', 'name': 'reflection_installer', 'tier': 'mod', 'load_order': 10},
+    'redux/reflection_fixes': {'camp': 'redux', 'name': 'reflection_fixes', 'tier': 'fix',
+                               'fix_parent': 'reflection_installer', 'load_order': 20},
+}
+layers_v2 = a_fix._camp_fix_layers('redux', 'Reflection/RefNisper')
+check('ASTRA-D6-1: после _invalidate_remote_cache план берёт v2, а не кэш v1', '2' * 64,
+      layers_v2[0][2]['Mods/Reflection/RefNisper/CacheData.dat']['sha256'])
+
+# F1230-la-d2-2 (ASTRA-D2-1): честный статус при отказе всех или части пунктов установки
+def _mk_inst_api(mods_list):
+    a_i = fresh_api('redux', [])
+    a_i.profile['mods'] = list(mods_list)
+    a_i.config = {'profiles': ['default'], 'last_profile': 'default'}
+    a_i.busy = True
+    a_i._cancel = threading.Event()
+    a_i._paused = threading.Event()
+    a_i._dl_bytes = 0
+    a_i._events = []
+    a_i._emit = lambda ev, pl=None: a_i._events.append((ev, pl))
+    a_i._save_profile = lambda: None
+    a_i._addons_after_install = lambda *a, **k: None
+    a_i._mods_dir = lambda: Path(tempfile.gettempdir()) / 'sr_inst_test'
+    return a_i
+
+# 1) _install_worker: 0 успехов, 2 ошибки -> статус 'Ошибка', error=True
+ai_all_fail = _mk_inst_api([{'type': 'unit', 'name': 'P1'}, {'type': 'unit', 'name': 'P2'}])
+ai_all_fail._install_one = lambda *a, **k: (_ for _ in ()).throw(OSError('disk full'))
+ai_all_fail._install_worker([0, 1])
+end_ev = [pl for ev, pl in ai_all_fail._events if ev == 'op_end'][-1]
+check('ASTRA-D2-1: _install_worker 0 успехов → статус Ошибка', 'Ошибка', end_ev['status'])
+check('ASTRA-D2-1: _install_worker 0 успехов → error=True', True, end_ev.get('error'))
+check('ASTRA-D2-1: _install_worker 0 успехов → пункты остались в очереди', 2, len(ai_all_fail.profile['mods']))
+check('ASTRA-D2-1: _install_worker 0 успехов → busy сброшен', False, ai_all_fail.busy)
+
+# 2) _install_worker: 1 успех, 1 ошибка -> 'Завершено с ошибками', error=True
+ai_part = _mk_inst_api([{'type': 'unit', 'name': 'OK'}, {'type': 'unit', 'name': 'BAD'}])
+def _part_one(m, *a, **k):
+    if m['name'] == 'BAD':
+        raise OSError('perm denied')
+ai_part._install_one = _part_one
+ai_part._install_worker([0, 1])
+end_part = [pl for ev, pl in ai_part._events if ev == 'op_end'][-1]
+check('ASTRA-D2-1: _install_worker частичный сбой → Завершено с ошибками', 'Завершено с ошибками', end_part['status'])
+check('ASTRA-D2-1: _install_worker частичный сбой → error=True', True, end_part.get('error'))
+check('ASTRA-D2-1: _install_worker частичный сбой → в очереди остался только BAD',
+      ['BAD'], [m['name'] for m in ai_part.profile['mods']])
+
+# 3) _install_set_worker: 0 успехов (bulk fail) -> статус 'Ошибка', error=True
+ai_set = _mk_inst_api([{'type': 'unit', 'name': 'U1'}, {'type': 'unit', 'name': 'U2'}])
+ai_set._install_bulk_merged = lambda *a, **k: (_ for _ in ()).throw(OSError('write fail'))
+ai_set._install_set_worker({'repo': 'r', 'tok': '', 'plan': None, 'bulk': list(ai_set.profile['mods'])})
+end_set = [pl for ev, pl in ai_set._events if ev == 'op_end'][-1]
+check('ASTRA-D2-1: _install_set_worker 0 успехов → статус Ошибка', 'Ошибка', end_set['status'])
+check('ASTRA-D2-1: _install_set_worker 0 успехов → error=True', True, end_set.get('error'))
+check('ASTRA-D2-1: _install_set_worker 0 успехов → оба пункта остались в очереди', 2, len(ai_set.profile['mods']))
+
+# F1230-la-d2-3 (ASTRA-D2-2) + F1230-la-d2-7 (AGY-D2-5) + F1015-L1-6 (AGY-D2-12):
+# профили, сброс кэшей, delete_profile неактивного, валидация имени, clear_mods
+with TemporaryDirectory() as ptmp:
+    pt = Path(ptmp)
+    g1, g2 = pt / 'Game1', pt / 'Game2'
+    (g1 / 'Mods' / 'Cat' / 'ModA').mkdir(parents=True)
+    (g1 / 'Mods' / 'Cat' / 'ModA' / 'ModuleInfo.txt').write_text('Name=ModA\n', encoding='utf-8')
+    (g2 / 'Mods').mkdir(parents=True)
+    pdir = pt / 'profiles'
+    pdir.mkdir()
+    cfile = pt / 'launcher_config.json'
+    with patch.object(app, 'PROFILES_DIR', pdir), patch.object(app, 'CONFIG_FILE', cfile):
+        ap = fresh_api('redux', [])
+        ap.busy = False
+        ap.current_profile = 'default'
+        ap.config = {'profiles': ['default', 'other'], 'last_profile': 'default', 'repo': 'r', 'forks': []}
+        ap.profile = {'name': 'default', 'game_path': str(g1), 'mods': [], 'enabled': [], 'base': 'redux',
+                      'base_files': {'camp': 'redux'}, 'installed_base': 'redux_base',
+                      'addon_files': {'redux/solar': {'name': 'Solar'}}}
+        ap._save_profile = app.Api._save_profile.__get__(ap, app.Api)
+        ap._save_config = app.Api._save_config.__get__(ap, app.Api)
+        ap._save_profile()
+        (pdir / 'other.json').write_text(json.dumps({
+            'name': 'other', 'game_path': str(g2), 'mods': [], 'enabled': [], 'base': 'universe'
+        }), encoding='utf-8')
+        ap._disk_index = {'mods': {'Cat/ModA': {'status': 'known'}}}
+        ap._updates = {'Cat/ModA': {'camp': 'redux', 'n': 1}}
+        ap._mercs_pending = ('root', 'manifest')
+        ap._fix_files_cache = {'redux/fixes': {'a': {}}}
+        ap.get_state = lambda: {'current_profile': ap.current_profile, 'game_path': ap.profile.get('game_path', ''),
+                                'profiles': list(ap.config['profiles'])}
+
+        # F1015-L1-6: запрещённые символы и зарезервированные имена Windows в new_profile
+        for bad_name in ('', '   ', 'a:b', 'a/b', 'a\\b', 'a*b', 'a?b', 'a"b', 'a<b', 'a>b', 'a|b', '..', 'foo..bar', 'CON', 'aux.txt', 'dot.'):
+            res_bad = ap.new_profile(bad_name)
+            check(f'AGY-D2-12: new_profile отклоняет {bad_name!r}', False, res_bad['ok'])
+        check('AGY-D2-12: список профилей не испорчен невалидными именами',
+              ['default', 'other'], ap.config['profiles'])
+
+        # switch_profile сбрасывает кэши прежней игры
+        ap.switch_profile('other')
+        check('ASTRA-D2-2: switch_profile сбрасывает _updates', {}, ap._updates)
+        check('ASTRA-D2-2: switch_profile сбрасывает _disk_index', None, ap._disk_index)
+        check('ASTRA-D2-2: switch_profile сбрасывает _mercs_pending', None, ap._mercs_pending)
+        check('ASTRA-D2-2: switch_profile сбрасывает _fix_files_cache', {}, ap._fix_files_cache)
+
+        # delete_profile неактивного профиля НЕ переключает текущий профиль
+        res_new = ap.new_profile('temp_prof')
+        check('AGY-D2-12: валидное имя профиля создаётся', True, res_new['ok'])
+        ap.switch_profile('other')
+        ap._updates = {'KeepMe': {'n': 1}}
+        res_del_inact = ap.delete_profile('temp_prof')
+        check('AGY-D2-5: delete_profile неактивного ok=True', True, res_del_inact['ok'])
+        check('AGY-D2-5: delete_profile неактивного оставляет текущий профиль other', 'other', ap.current_profile)
+        check('AGY-D2-5: delete_profile неактивного не трогает кэш текущего', {'KeepMe': {'n': 1}}, ap._updates)
+
+        # delete_profile активного профиля переключает на default и сбрасывает кэши
+        res_del_act = ap.delete_profile('other')
+        check('AGY-D2-5: delete_profile активного переключает на default', 'default', ap.current_profile)
+        check('ASTRA-D2-2: delete_profile активного сбрасывает _updates', {}, ap._updates)
+
+        # clear_mods сбрасывает кэши, снимки, _index.json и base_files/addon_files
+        ap._disk_index = {'mods': {'Cat/ModA': {}}}
+        ap._updates = {'Cat/ModA': {'n': 1}}
+        ap._mercs_pending = ('r', 'm')
+        core.save_install_snapshot(g1 / 'Mods', 'Cat/ModA', 'v1', {'Mods/Cat/ModA/ModuleInfo.txt': 'a'})
+        core.save_disk_index(g1 / 'Mods', {'mods': {}})
+        ap._emit = lambda *a: None
+        res_clr = ap.clear_mods()
+        check('AGY-D2-5: clear_mods ok=True', True, res_clr['ok'])
+        check('AGY-D2-5: clear_mods сбросил _disk_index', None, ap._disk_index)
+        check('AGY-D2-5: clear_mods сбросил _updates', {}, ap._updates)
+        check('AGY-D2-5: clear_mods сбросил _mercs_pending', None, ap._mercs_pending)
+        check('AGY-D2-5: clear_mods очистил base_files', False, 'base_files' in ap.profile)
+        check('AGY-D2-5: clear_mods очистил addon_files', False, 'addon_files' in ap.profile)
+        check('AGY-D2-5: clear_mods удалил снимок мода', None, core.load_install_snapshot(g1 / 'Mods', 'Cat/ModA'))
+        check('AGY-D2-5: clear_mods удалил _index.json', None, core.load_disk_index(g1 / 'Mods'))
+
+# F1230-la-d2-4 (AGY-D2-1): _fork_commit_date передаёт 3 аргумента в unit_remote_updated
+a_fd = fresh_api('redux', [])
+a_fd.config = {'forks': [{'repo': 'org/fork', 'token': 'tok123'}]}
+_fd_calls = []
+def _fake_uru(repo, camp, token):
+    _fd_calls.append((repo, camp, token))
+    return '2026-12-30T10:00:00Z'
+with patch.object(core, 'unit_remote_updated', side_effect=_fake_uru):
+    got_dt = a_fd._fork_commit_date()
+check('AGY-D2-1: _fork_commit_date возвращает дату коммита форка', '2026-12-30T10:00:00Z', got_dt)
+check('AGY-D2-1: unit_remote_updated вызван с 3 аргументами', [('org/fork', None, 'tok123')], _fd_calls)
+
+# F1230-la-d3-2 (ASTRA-D3-1): pick_game_folder не сохраняет путь; save_settings/set_forks блокируют при busy
+a_set = fresh_api('redux', [])
+a_set.busy = True
+a_set.profile = {'name': 'default', 'game_path': 'C:/OldGame', 'base': 'redux', 'mods': []}
+a_set.config = {'repo': 'old/repo', 'forks': [{'repo': 'old/fork', 'token': 't'}], 'profiles': ['default']}
+a_set._save_profile = lambda: (_ for _ in ()).throw(AssertionError('save must not be called'))
+a_set._save_config = lambda: (_ for _ in ()).throw(AssertionError('save_config must not be called'))
+class _FakeWin:
+    def create_file_dialog(self, *a, **k):
+        return ['D:/NewGame']
+with patch.object(app, '_WINDOW', _FakeWin()):
+    picked = a_set.pick_game_folder()
+check('ASTRA-D3-1: pick_game_folder возвращает выбранный путь', 'D:/NewGame', picked)
+check('ASTRA-D3-1: pick_game_folder НЕ меняет profile[game_path]', 'C:/OldGame', a_set.profile['game_path'])
+res_sf = a_set.set_forks([{'repo': 'new/fork', 'token': ''}])
+check('ASTRA-D3-1: set_forks при busy=True возвращает busy=True', True, res_sf.get('busy'))
+check('ASTRA-D3-1: set_forks при busy=True не меняет форки', ['old/fork'], [f['repo'] for f in a_set.config['forks']])
+res_ss = a_set.save_settings('D:/NewGame', 'new/repo', None, 'universe', forks=[{'repo': 'new/fork', 'token': ''}])
+check('ASTRA-D3-1: save_settings при busy=True возвращает busy=True', True, res_ss.get('busy'))
+check('ASTRA-D3-1: save_settings при busy=True не меняет game_path и forks',
+      ('C:/OldGame', ['old/fork']), (a_set.profile['game_path'], [f['repo'] for f in a_set.config['forks']]))
+
+# F1219-L1-1 (AGY-D2-7): сбой чтения манифеста в _all_unit_maps не кэшируется навсегда и даёт partial
+a_um = fresh_api('redux', [])
+a_um.config = {'repo': 'test/repo'}
+a_um._pub_cache_all = None
+a_um._cancel = threading.Event()
+a_um._paused = threading.Event()
+a_um._packs_cache = {
+    'redux/good_pack': {'camp': 'redux', 'name': 'good_pack', 'tier': 'mod'},
+    'redux/bad_pack': {'camp': 'redux', 'name': 'bad_pack', 'tier': 'mod'},
+}
+a_um._get_packs = lambda tok=None: a_um._packs_cache
+a_um._fork_unit_overlay = lambda c, u: (None, None)
+_bad_fail = {'fail': True}
+def _fake_load_man(repo, path, tok):
+    if 'bad_pack' in path and _bad_fail['fail']:
+        raise OSError('network timeout')
+    if path.endswith('code.manifest.json'):
+        return {'Mods/Cat/M/a.txt': {'sha256': 'a' * 64}}
+    return {}
+with patch.object(core, '_load_manifest', side_effect=_fake_load_man):
+    maps1 = a_um._all_unit_maps()
+    check('AGY-D2-7: сбой манифеста выставляет _pub_cache_all_incomplete=True', True, a_um._pub_cache_all_incomplete)
+    check('AGY-D2-7: неполный результат НЕ кэшируется в _pub_cache_all', None, a_um._pub_cache_all)
+    _bad_fail['fail'] = False
+    maps2 = a_um._all_unit_maps()
+    check('AGY-D2-7: повторный вызов после восстановления получает оба пака', 2, len(maps2))
+    check('AGY-D2-7: после восстановления incomplete=False и кэш заполнен',
+          (False, True), (a_um._pub_cache_all_incomplete, a_um._pub_cache_all is not None))
+
+# F1015-fixL5-1 (AGY-D2-8): _apply_merge_worker гарантированно сбрасывает busy даже при сбое _save_profile,
+# а res is None в _plan_merge_disk/_plan_merge_profile добавляется в _merge_failed
+a_mg = fresh_api('redux', [{'type': 'desc', 'id': 'Cat/Mod1'}])
+a_mg.config = {}
+a_mg.busy = True
+a_mg._cancel = threading.Event()
+a_mg._paused = threading.Event()
+a_mg._merge_queue = []
+a_mg._merge_failed = []
+a_mg._merge_cancelled = False
+a_mg._updates = {'Cat/Mod1': {'camp': 'redux', 'n': 1}}
+a_mg._events = []
+a_mg._emit = lambda ev, pl=None: a_mg._events.append((ev, pl))
+a_mg._save_profile = lambda: (_ for _ in ()).throw(PermissionError('locked'))
+a_mg._mods_dir = lambda: Path(tempfile.gettempdir()) / 'sr_mg_test'
+a_mg._download_dir = lambda: Path(tempfile.gettempdir())
+pm_fake = {
+    'desc': {'id': 'Cat/Mod1'},
+    'plan': {'id': 'Cat/Mod1', 'version_new': 'v2', 'summary': {'update': 1}},
+    'index': {},
+    'target': ('profile', 0),
+}
+with patch.object(core, 'apply_update_plan', return_value={'written': 1, 'skipped': 0}):
+    a_mg._apply_merge_worker(pm_fake, {})
+mg_ends = [pl for ev, pl in a_mg._events if ev == 'op_end']
+check('AGY-D2-8: при сбое _save_profile busy сброшен в False', False, a_mg.busy)
+check('AGY-D2-8: при сбое _save_profile отправлен ровно 1 op_end со статусом Ошибка',
+      [('Ошибка', True)], [(e['status'], bool(e.get('error'))) for e in mg_ends])
+
+a_mg2 = fresh_api('redux', [])
+a_mg2.config = {}
+a_mg2.busy = True
+a_mg2._cancel = threading.Event()
+a_mg2._paused = threading.Event()
+a_mg2._merge_queue = []
+a_mg2._merge_failed = []
+a_mg2._merge_cancelled = False
+a_mg2._events = []
+a_mg2._emit = lambda ev, pl=None: a_mg2._events.append((ev, pl))
+a_mg2._resolve_disk_update = lambda mid: None
+a_mg2._plan_merge_disk('Cat/MissingMod')
+mg2_end = [pl for ev, pl in a_mg2._events if ev == 'op_end'][-1]
+check('AGY-D2-8: пустой _resolve_disk_update завершает серию со статусом Ошибка', 'Ошибка', mg2_end['status'])
+check('AGY-D2-8: после пустого _resolve_disk_update busy=False', False, a_mg2.busy)
+
+# F1230-la-d3-1 (AGY-D3-2): requirements.txt и start_launcher.bat
+_root_repo = Path(__file__).resolve().parents[1]
+_req_txt = (_root_repo / 'requirements.txt').read_text(encoding='utf-8')
+_bat_txt = (_root_repo / 'start_launcher.bat').read_text(encoding='utf-8')
+check('AGY-D3-2: pywebview добавлен в requirements.txt', True, 'pywebview' in _req_txt.lower())
+check('AGY-D3-2: start_launcher.bat запускает webui\\app.py', True, 'webui\\app.py' in _bat_txt)
+check('AGY-D3-2: start_launcher.bat не запускает устаревший launcher.py', False, 'launcher.py' in _bat_txt)
+
+print('=== Раунд 2: регрессионные и негативные тесты RL-1..RL-25 ===')
+import hashlib
+import os
+import stat
+
+def _r2_sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+# RL-1 + RL-21: три контроля — тайм-аут описи исправлений/ассетов, восстановление, настоящее удаление
+with TemporaryDirectory() as r1_tmp:
+    r1_root = Path(r1_tmp) / 'Game'
+    r1_mods = r1_root / 'Mods'
+    r1_mod = r1_mods / 'G' / 'A'
+    r1_mod.mkdir(parents=True)
+    mi_b = b'Name=A\n'
+    x_b = b'fix-payload'
+    mi_sh, x_sh = _r2_sha(mi_b), _r2_sha(x_b)
+    (r1_mod / 'ModuleInfo.txt').write_bytes(mi_b)
+    (r1_mod / 'X.dat').write_bytes(x_b)
+    r1_snaps = Path(r1_tmp) / 'snaps'
+    core.save_install_snapshot(
+        r1_mods, 'G/A', 'v1',
+        {'Mods/G/A/ModuleInfo.txt': mi_sh, 'Mods/G/A/X.dat': x_sh},
+        snap_dir=r1_snaps,
+    )
+    a_r1 = fresh_api('redux', [])
+    a_r1.config = {'repo': 'r/r', 'forks': [], 'profiles': ['default'], 'last_profile': 'default'}
+    a_r1.profile = {'name': 'default', 'game_path': str(r1_root), 'mods': [], 'enabled': [], 'base': 'redux'}
+    a_r1.busy = False
+    a_r1._cancel = threading.Event()
+    a_r1._paused = threading.Event()
+    a_r1._pub_cache_all = None
+    a_r1._pub_cache = {}
+    a_r1._pub_mtimes_all = {}
+    a_r1._idx_by_repo = {}
+    a_r1._cat_by_repo = {}
+    a_r1._fork_man_cache = {}
+    a_r1._fix_files_cache = {}
+    a_r1._unit_man_cache = {}
+    a_r1._disk_index = None
+    a_r1._failed_units = set()
+    a_r1._fixparent = {}
+    a_r1._remote_gen = 0
+    a_r1._pub_cache_all_incomplete = False
+    a_r1._events = []
+    a_r1._emit = lambda ev, pl=None: a_r1._events.append((ev, pl))
+    a_r1._save_profile = lambda: None
+    a_r1._download_dir = lambda: Path(r1_tmp)
+    a_r1._packs_cache = {
+        'redux/main': {'camp': 'redux', 'name': 'main', 'tier': 'mod', 'load_order': 10},
+        'redux/fix': {'camp': 'redux', 'name': 'fix', 'tier': 'fix', 'fix_parent': 'main', 'load_order': 20},
+    }
+    a_r1._get_packs = lambda tok=None: a_r1._packs_cache
+    a_r1._catalog_cache = {
+        'G/A': {'name': 'A', 'default_source': 'redux/main', 'variants': [{'source': 'redux/main'}]}
+    }
+    r1_state = {'fix_fail': True, 'asset_fail': False, 'deleted': False}
+    def _r1_load_man(repo, path, tok):
+        if 'redux/fix/' in path:
+            if r1_state['fix_fail']:
+                raise OSError('fix manifest timeout')
+            if path.endswith('code.manifest.json') and not r1_state['deleted']:
+                return {'Mods/G/A/X.dat': {'sha256': x_sh}}
+            return {}
+        if 'redux/main/' in path:
+            if path.endswith('assets.manifest.json') and r1_state['asset_fail']:
+                raise OSError('assets manifest timeout')
+            if path.endswith('code.manifest.json'):
+                return {'Mods/G/A/ModuleInfo.txt': {'sha256': mi_sh}}
+            return {}
+        return {}
+    r1_main_desc = {'id': 'G/A', 'source': 'redux/main', 'version': 'v1',
+                    'files': {'code': {'Mods/G/A/ModuleInfo.txt': {'sha256': mi_sh}}, 'assets': {}}}
+    with patch.object(core, '_load_manifest', side_effect=_r1_load_man), \
+         patch.object(core, 'load_chunk_index', return_value={'blobs': {mi_sh: {'chunk': 'c'}, x_sh: {'chunk': 'c'}}, 'chunks': {}}), \
+         patch.object(core, 'descriptor_for', return_value=r1_main_desc), \
+         patch.object(core, '_snap_dir', return_value=r1_snaps):
+        # Контроль 1a: тайм-аут описи исправлений -> G/A НЕ попадает в _updates, X.dat не удаляется
+        a_r1._events.clear()
+        a_r1._check_updates_worker()
+        r1_end = [pl for ev, pl in a_r1._events if ev == 'op_end'][-1]
+        check('RL-1: тайм-аут описи фиксов -> частичный итог error=True', True, r1_end.get('error'))
+        check('RL-1: тайм-аут описи фиксов -> G/A не попал в _updates', False, 'G/A' in a_r1._updates)
+        # Попытка обновить G/A при недоступной описи фиксов прерывается ДО удаления X.dat
+        a_r1._events.clear()
+        a_r1._merge_queue, a_r1._merge_failed, a_r1._merge_cancelled = [], [], False
+        a_r1._merge_applied, a_r1._merge_total = {}, 1
+        a_r1._plan_merge_disk('G/A')
+        r1_mg_end = [pl for ev, pl in a_r1._events if ev == 'op_end'][-1]
+        check('RL-1: обновление при сбое описи фиксов завершено ошибкой', True, r1_mg_end.get('error'))
+        check('RL-1: установленный файл X.dat уцелел на диске', True, (r1_mod / 'X.dat').is_file())
+
+        # Контроль 1b: сбой только assets.manifest.json основного пака -> G/A не попал в _updates
+        r1_state['fix_fail'] = False
+        r1_state['asset_fail'] = True
+        a_r1._unit_man_cache = {}
+        a_r1._pub_cache_all = None
+        a_r1._events.clear()
+        a_r1._check_updates_worker()
+        check('RL-1: сбой только assets.manifest.json -> G/A не попал в _updates', False, 'G/A' in a_r1._updates)
+
+        # Контроль 2: восстановление связи -> 0 обновлений, error=False, X.dat на месте
+        r1_state['asset_fail'] = False
+        a_r1._events.clear()
+        a_r1._check_updates_worker()
+        r1_rec = [pl for ev, pl in a_r1._events if ev == 'op_end'][-1]
+        check('RL-1: после восстановления связи 0 обновлений и error=False', ({}, False),
+              (a_r1._updates, bool(r1_rec.get('error'))))
+        check('RL-1: после восстановления X.dat на месте', x_b, (r1_mod / 'X.dat').read_bytes())
+
+        # Контроль 3: настоящее удаление файла автором -> детект n=1, удаление, текст тоста RL-21, повторно 0
+        r1_state['deleted'] = True
+        a_r1._invalidate_remote_cache()
+        a_r1._packs_cache = {
+            'redux/main': {'camp': 'redux', 'name': 'main', 'tier': 'mod', 'load_order': 10},
+            'redux/fix': {'camp': 'redux', 'name': 'fix', 'tier': 'fix', 'fix_parent': 'main', 'load_order': 20},
+        }
+        a_r1._catalog_cache = {
+            'G/A': {'name': 'A', 'default_source': 'redux/main', 'variants': [{'source': 'redux/main'}]}
+        }
+        a_r1._events.clear()
+        a_r1._check_updates_worker()
+        check('RL-1: настоящее удаление автором обнаружено (n=1)', 1, (a_r1._updates.get('G/A') or {}).get('n'))
+        desc_d, plan_d, idx_d = a_r1._resolve_disk_update('G/A')
+        check('RL-1: план настоящего удаления имеет deleted_clean=1', 1, plan_d['summary'].get('deleted_clean'))
+        a_r1._events.clear()
+        a_r1._merge_queue, a_r1._merge_failed, a_r1._merge_cancelled = [], [], False
+        a_r1._merge_applied, a_r1._merge_total, a_r1._silent_updates = {}, 1, []
+        a_r1._apply_merge_worker({'desc': desc_d, 'plan': plan_d, 'index': idx_d, 'target': ('disk', 'G/A')}, {}, silent=True)
+        check('RL-1: настоящее удаление стерло X.dat', False, (r1_mod / 'X.dat').exists())
+        sil_evs = [pl for ev, pl in a_r1._events if ev == 'merge_silent']
+        check('RL-21: merge_silent сообщает об удалённом файле вместо «без изменений»',
+              'удалено 1 файл', sil_evs[-1]['sub'] if sil_evs else '')
+        a_r1._events.clear()
+        a_r1._check_updates_worker()
+        check('RL-1: повторная проверка после настоящего удаления дала 0', {}, a_r1._updates)
+
+# RL-2: скрытые сбои установки (нет дескриптора, пустой индекс/missing в desc/unit/camp/install_set)
+with TemporaryDirectory() as r2_tmp:
+    r2_root = Path(r2_tmp) / 'Game'
+    r2_mods = r2_root / 'Mods'
+    r2_mods.mkdir(parents=True)
+    # 2a) _overlay вернул (None, None) -> пункт остаётся в очереди, статус Ошибка
+    a_r2a = _mk_inst_api([{'type': 'desc', 'id': 'G/Missing', 'name': 'Missing'}])
+    a_r2a._mods_dir = lambda: r2_mods
+    a_r2a._download_dir = lambda: Path(r2_tmp)
+    a_r2a._overlay = lambda mid, src=None: (None, None)
+    a_r2a._install_worker([0])
+    e2a = [pl for ev, pl in a_r2a._events if ev == 'op_end'][-1]
+    check('RL-2: _overlay=(None,None) -> Ошибка и пункт остался в очереди',
+          ('Ошибка', True, 1), (e2a['status'], bool(e2a.get('error')), len(a_r2a.profile['mods'])))
+
+    # 2b) install_set с 2 модами: 1-й ok, 2-й missing=1 -> удаляется только 1-й, статус Завершено с ошибками
+    m_ok = {'type': 'desc', 'id': 'G/Ok', 'name': 'Ok'}
+    m_miss = {'type': 'desc', 'id': 'G/Miss', 'name': 'Miss'}
+    a_r2b = _mk_inst_api([m_ok, m_miss])
+    a_r2b._mods_dir = lambda: r2_mods
+    a_r2b._download_dir = lambda: Path(r2_tmp)
+    a_r2b._overlay_plan = lambda plan: {'blobs': {}, 'chunks': {}}
+    a_r2b._with_camp_fixes = lambda d, s=None, o=None, strict=False: (d, {})
+    r2_plan = {
+        'order': ['G/Ok', 'G/Miss'],
+        'mods': {
+            'G/Ok': {'id': 'G/Ok', 'version': 'v1', 'files': {'code': {}, 'assets': {}}},
+            'G/Miss': {'id': 'G/Miss', 'version': 'v1', 'files': {'code': {}, 'assets': {}}},
+        },
+    }
+    with patch.object(core, 'install_set', return_value={
+        'G/Ok': {'missing': 0, 'code_files': 1},
+        'G/Miss': {'missing': 1, 'code_files': 0},
+    }):
+        a_r2b._install_set_worker({'repo': 'r', 'tok': '', 'plan': r2_plan, 'bulk': []})
+    e2b = [pl for ev, pl in a_r2b._events if ev == 'op_end'][-1]
+    check('RL-2: install_set частичный missing -> Завершено с ошибками и остался только G/Miss',
+          ('Завершено с ошибками', True, ['G/Miss']),
+          (e2b['status'], bool(e2b.get('error')), [m['id'] for m in a_r2b.profile['mods']]))
+
+    # 2c) одиночный desc с missing=1 -> Ошибка, пункт остался в очереди
+    a_r2c = _mk_inst_api([{'type': 'desc', 'id': 'G/EmptyIdx', 'name': 'EmptyIdx'}])
+    a_r2c._mods_dir = lambda: r2_mods
+    a_r2c._download_dir = lambda: Path(r2_tmp)
+    a_r2c._overlay = lambda mid, src=None: (
+        {'id': mid, 'version': 'v1', 'files': {'code': {'Mods/G/EmptyIdx/a.txt': {'sha256': 'a' * 64}}, 'assets': {}}},
+        {'blobs': {}, 'chunks': {}},
+    )
+    a_r2c._with_camp_fixes = lambda d, s=None, o=None, strict=False: (d, {})
+    a_r2c._install_worker([0])
+    e2c = [pl for ev, pl in a_r2c._events if ev == 'op_end'][-1]
+    check('RL-2: пустой индекс в desc -> Ошибка и пункт остался в очереди',
+          ('Ошибка', True, 1), (e2c['status'], bool(e2c.get('error')), len(a_r2c.profile['mods'])))
+
+# RL-4 + RL-19 + RL-5 + RL-7 + RL-8: профили на Windows, частичный clear_mods, _disk_names, _mods_dir без mkdir
+with TemporaryDirectory() as r4_tmp:
+    r4 = Path(r4_tmp)
+    g_a, g_b = r4 / 'GameA', r4 / 'GameB'
+    (g_a / 'Mods' / 'G' / 'A').mkdir(parents=True)
+    (g_a / 'Mods' / 'G' / 'A' / 'ModuleInfo.txt').write_text('Name=ModOne\n', encoding='utf-8')
+    (g_a / 'Mods' / 'G' / 'A' / 'X.dat').write_bytes(b'ro-file')
+    (g_a / 'Mods' / 'G' / 'A' / 'Y.dat').write_bytes(b'del-file')
+    (g_b / 'Mods' / 'G' / 'A').mkdir(parents=True)
+    (g_b / 'Mods' / 'G' / 'A' / 'ModuleInfo.txt').write_text('Name=ModOther\n', encoding='utf-8')
+    g_empty = r4 / 'GameEmpty'
+    (g_empty / 'Mods').mkdir(parents=True)
+    pdir4 = r4 / 'profiles'
+    pdir4.mkdir()
+    cfile4 = r4 / 'launcher_config.json'
+    snaps4 = r4 / 'snaps_a'
+    with patch.object(app, 'PROFILES_DIR', pdir4), patch.object(app, 'CONFIG_FILE', cfile4):
+        a4 = fresh_api('redux', [])
+        a4.busy = False
+        a4.current_profile = 'default'
+        a4.config = {'profiles': ['default', 'Second'], 'last_profile': 'default', 'repo': 'r', 'forks': []}
+        a4.profile = {'name': 'default', 'game_path': str(g_a), 'mods': [{'type': 'desc', 'id': 'G/A', 'update_available': True, 'last_downloaded': '2026-01-01'}],
+                      'enabled': [], 'base': 'redux', 'base_files': {'camp': 'redux'},
+                      'installed_base': 'redux_base', 'addon_files': {'redux/add': {'name': 'Add'}}}
+        a4._save_profile = app.Api._save_profile.__get__(a4, app.Api)
+        a4._save_config = app.Api._save_config.__get__(a4, app.Api)
+        a4._catalog_cache = {
+            'G/A': {'name': 'ModOne', 'variants': [{'source': 'redux/m'}]},
+            'G/A@Other': {'name': 'ModOther', 'variants': [{'source': 'universe/m'}]},
+        }
+        a4._save_profile()
+        (pdir4 / 'Second.json').write_text(json.dumps({
+            'name': 'Second', 'game_path': str(g_b), 'mods': [], 'enabled': [], 'base': 'universe'
+        }), encoding='utf-8')
+        a4.get_state = lambda: {'current_profile': a4.current_profile, 'game_path': a4.profile.get('game_path', ''),
+                                'profiles': list(a4.config['profiles'])}
+
+        # RL-4: Default не создаётся и не удаляет default.json
+        check('RL-4: new_profile("Default") отклонён', False, a4.new_profile('Default')['ok'])
+        check('RL-4: delete_profile("Default") отклонён', False, a4.delete_profile('Default')['ok'])
+        check('RL-4: default.json цел на диске', True, (pdir4 / 'default.json').is_file())
+
+        # RL-4 + RL-19: import_profile("test..foo.json") санитизирует ".." и проходит _validate_profile_name
+        imp_src = r4 / 'test..foo.json'
+        imp_src.write_text(json.dumps({'name': 'default', 'enabled': ['G/A']}), encoding='utf-8')
+        class _ImpWin:
+            def create_file_dialog(self, *a, **k):
+                return [str(imp_src)]
+        with patch.object(app, '_WINDOW', _ImpWin()):
+            r_imp = a4.import_profile()
+        check('RL-4: import_profile("test..foo.json") ok=True', True, r_imp['ok'])
+        check('RL-4: импортированное имя проходит _validate_profile_name', (r_imp['name'], None),
+              app._validate_profile_name(r_imp['name']))
+
+        # RL-19: delete_profile при отказе unlink оставляет профиль в списке
+        (pdir4 / 'Alpha.json').write_text(json.dumps({'name': 'Alpha', 'enabled': ['G/Old']}), encoding='utf-8')
+        a4.config['profiles'].append('Alpha')
+        _orig_unlink = Path.unlink
+        def _deny_alpha_unlink(self_p, *a, **k):
+            if self_p.name.lower() == 'alpha.json':
+                raise PermissionError('read-only')
+            return _orig_unlink(self_p, *a, **k)
+        with patch.object(Path, 'unlink', _deny_alpha_unlink):
+            r_del_ro = a4.delete_profile('Alpha')
+        check('RL-19: отказ unlink в delete_profile возвращает ok=False', False, r_del_ro['ok'])
+        check('RL-19: профиль Alpha остался в списке config[profiles]', True, 'Alpha' in a4.config['profiles'])
+
+        # RL-7: _disk_names сбрасывается при switch_profile -> _installed_variant_key видит новый вариант
+        check('RL-7: в GameA _installed_variant_key -> G/A', 'G/A', a4._installed_variant_key('G/A'))
+        a4.switch_profile('Second')
+        check('RL-7: после switch_profile _installed_variant_key -> G/A@Other', 'G/A@Other',
+              a4._installed_variant_key('G/A'))
+        a4.switch_profile('default')
+
+        # RL-8: save_settings с несуществующим путём НЕ создаёт каталог на диске
+        missing_game = r4 / 'NoSuchGame' / 'Sub'
+        a4.save_settings(str(missing_game), 'r', None, 'redux')
+        check('RL-8: save_settings НЕ создаёт отсутствующую папку игры', False, missing_game.exists())
+        check('RL-8: _require_game сообщает о недоступности отсутствующей папки', True,
+              a4._require_game() is not None)
+
+        # RL-7: смена пути на пустую игру внутри профиля очищает base_files/addon_files/update_available
+        a4.profile['base_files'] = {'camp': 'redux'}
+        a4.profile['installed_base'] = 'redux_base'
+        a4.profile['addon_files'] = {'redux/add': {'name': 'Add'}}
+        a4.profile['mods'] = [{'type': 'desc', 'id': 'G/A', 'update_available': True, 'last_downloaded': '2026-01-01'}]
+        a4.save_settings(str(g_empty), 'r', None, 'redux')
+        check('RL-7: смена пути очистила base_files/installed_base/addon_files',
+              (False, False, False),
+              ('base_files' in a4.profile, 'installed_base' in a4.profile, 'addon_files' in a4.profile))
+        check('RL-7: смена пути сбросила update_available и last_downloaded у пунктов',
+              (False, None), (a4.profile['mods'][0]['update_available'], a4.profile['mods'][0]['last_downloaded']))
+
+        # RL-5: частичный clear_mods (X.dat read-only) сохраняет снимок уцелевшего X.dat
+        a4.save_settings(str(g_a), 'r', None, 'redux')
+        core.save_install_snapshot(
+            g_a / 'Mods', 'G/A', 'v1',
+            {'Mods/G/A/X.dat': _r2_sha(b'ro-file'), 'Mods/G/A/Y.dat': _r2_sha(b'del-file')},
+            snap_dir=snaps4,
+        )
+        core.save_disk_index(g_a / 'Mods', {'mods': {}}, snap_dir=snaps4)
+        ro_x = g_a / 'Mods' / 'G' / 'A' / 'X.dat'
+        os.chmod(ro_x, stat.S_IREAD)
+        try:
+            with patch.object(core, '_snap_dir', return_value=snaps4):
+                r_clr_part = a4.clear_mods()
+            check('RL-5: частичный clear_mods возвращает ok=False, partial=True, failed=1',
+                  (False, True, 1), (r_clr_part['ok'], bool(r_clr_part.get('partial')), r_clr_part.get('failed')))
+            check('RL-5: уцелевший X.dat остался на диске', True, ro_x.is_file())
+            sn_after = core.load_install_snapshot(g_a / 'Mods', 'G/A', snap_dir=snaps4)
+            check('RL-5: снимок сохранил запись для уцелевшего X.dat и убрал удалённый Y.dat',
+                  ['Mods/G/A/X.dat'], list((sn_after or {}).get('files', {}).keys()))
+        finally:
+            os.chmod(ro_x, stat.S_IWRITE)
+
+        # RL-5: отсутствующая папка Mods тоже очищает снимки и base_files профиля
+        g_nomods = r4 / 'GameNoMods'
+        g_nomods.mkdir()
+        snaps_nm = r4 / 'snaps_nm'
+        core.save_install_snapshot(g_nomods / 'Mods', 'G/Old', 'v1', {'Mods/G/Old/a.txt': 'a' * 64}, snap_dir=snaps_nm)
+        a4.profile['game_path'] = str(g_nomods)
+        a4.profile['base_files'] = {'camp': 'redux'}
+        with patch.object(core, '_snap_dir', return_value=snaps_nm):
+            r_clr_nm = a4.clear_mods()
+        check('RL-5: clear_mods без папки Mods очистил снимок и base_files',
+              (True, None, False),
+              (r_clr_nm['ok'], core.load_install_snapshot(g_nomods / 'Mods', 'G/Old', snap_dir=snaps_nm),
+               'base_files' in a4.profile))
+
+# RL-9: устаревший фоновый прогрев источника A не перетирает кэш после смены источника на B
+a_r9 = fresh_api('redux', [])
+a_r9.config = {'repo': 'org/sourceA', 'forks': []}
+a_r9.profile = {'name': 'default', 'game_path': 'C:/Game', 'mods': [], 'enabled': [], 'base': 'redux'}
+a_r9.busy = False
+a_r9._cancel = threading.Event()
+a_r9._paused = threading.Event()
+a_r9._warming_labels = False
+a_r9._warm_labels_tries = 0
+a_r9._pub_cache_all = None
+a_r9._remote_gen = 0
+a_r9._disk_index = {'mods': {'G/A': {'files': {}}}}
+a_r9._events = []
+a_r9._emit = lambda ev, pl=None: a_r9._events.append((ev, pl))
+a_r9._packs_cache = {'redux/p': {'camp': 'redux', 'name': 'p', 'tier': 'mod'}}
+a_r9._get_packs = lambda tok=None: {'redux/p': {'camp': 'redux', 'name': 'p', 'tier': 'mod'}}
+a_r9._fork_unit_overlay = lambda c, u: (None, None)
+ev9_entered = threading.Event()
+ev9_release = threading.Event()
+def _r9_load_man(repo, path, tok):
+    if repo == 'org/sourceA' and path.endswith('code.manifest.json'):
+        ev9_entered.set()
+        ev9_release.wait(timeout=5)
+        return {'Mods/G/A/f.txt': {'sha256': 'a' * 64}}
+    if repo == 'org/sourceB' and path.endswith('code.manifest.json'):
+        return {'Mods/G/A/f.txt': {'sha256': 'b' * 64}}
+    return {}
+with patch.object(core, '_load_manifest', side_effect=_r9_load_man):
+    a_r9._warm_variant_labels()
+    check('RL-9: фоновый прогрев A дошёл до чтения описи', True, ev9_entered.wait(timeout=5))
+    a_r9.config['repo'] = 'org/sourceB'
+    a_r9._invalidate_remote_cache()
+    ev9_release.set()
+    time.sleep(0.15)
+    check('RL-9: устаревший ответ A не заполнил _pub_cache_all', None, a_r9._pub_cache_all)
+    maps_b = dict(a_r9._all_unit_maps())
+    check('RL-9: после сброса _all_unit_maps вернул SHA источника B', 'b' * 64,
+          maps_b.get('redux/p', {}).get('G/A/f.txt'))
+
+# RL-10: временный сбой описи форка не кэшируется как {} и помечает проверку частичной
+with TemporaryDirectory() as r10_tmp:
+    r10_root = Path(r10_tmp) / 'Game'
+    (r10_root / 'Mods' / 'G' / 'A').mkdir(parents=True)
+    mi10 = b'Name=A\n'
+    sh_old10, sh_new10 = _r2_sha(mi10), _r2_sha(b'fork-fix')
+    (r10_root / 'Mods' / 'G' / 'A' / 'ModuleInfo.txt').write_bytes(mi10)
+    a10 = fresh_api('redux', [])
+    a10.config = {'repo': 'main/repo', 'forks': [{'repo': 'fork/repo', 'token': ''}], 'profiles': ['default']}
+    a10.profile = {'name': 'default', 'game_path': str(r10_root), 'mods': [], 'enabled': [], 'base': 'redux'}
+    a10.busy = False
+    a10._cancel = threading.Event()
+    a10._paused = threading.Event()
+    a10._pub_cache_all = None
+    a10._pub_cache = {}
+    a10._pub_mtimes_all = {}
+    a10._idx_by_repo = {}
+    a10._cat_by_repo = {}
+    a10._fork_man_cache = {}
+    a10._fix_files_cache = {}
+    a10._unit_man_cache = {}
+    a10._disk_index = None
+    a10._failed_units = set()
+    a10._fixparent = {}
+    a10._remote_gen = 0
+    a10._pub_cache_all_incomplete = False
+    a10._events = []
+    a10._emit = lambda ev, pl=None: a10._events.append((ev, pl))
+    a10._save_profile = lambda: None
+    a10._packs_cache = {'redux/p': {'camp': 'redux', 'name': 'p', 'tier': 'mod'}}
+    a10._get_packs = lambda tok=None: a10._packs_cache
+    a10._catalog_cache = {'G/A': {'name': 'A', 'default_source': 'redux/p', 'variants': [{'source': 'redux/p'}]}}
+    f10_fail = {'fail': True, 'calls': 0}
+    def _r10_man(repo, path, tok):
+        if repo == 'fork/repo' and path.endswith('code.manifest.json'):
+            f10_fail['calls'] += 1
+            if f10_fail['fail']:
+                raise OSError('fork timeout')
+            return {'Mods/G/A/ModuleInfo.txt': {'sha256': sh_new10}}
+        if repo == 'main/repo' and path.endswith('code.manifest.json'):
+            return {'Mods/G/A/ModuleInfo.txt': {'sha256': sh_old10}}
+        return {}
+    with patch.object(core, '_load_manifest', side_effect=_r10_man), \
+         patch.object(core, 'load_chunk_index', return_value={'blobs': {sh_old10: {'chunk': 'c'}, sh_new10: {'chunk': 'c'}}, 'chunks': {}}), \
+         patch.object(core, '_snap_dir', return_value=Path(r10_tmp) / 'sn'):
+        a10._check_updates_worker()
+        e10_1 = [pl for ev, pl in a10._events if ev == 'op_end'][-1]
+        check('RL-10: при сбое описи форка первая проверка частичная (error=True)', True, e10_1.get('error'))
+        f10_fail['fail'] = False
+        a10._events.clear()
+        a10._check_updates_worker()
+        e10_2 = [pl for ev, pl in a10._events if ev == 'op_end'][-1]
+        check('RL-10: вторая проверка без сброса кэша повторила запрос к форку и нашла обновление',
+              (2, True, False), (f10_fail['calls'], 'G/A' in a10._updates, bool(e10_2.get('error'))))
+
+# RL-11 (app): _mark_base_installed не вызывается до успеха reconstruct_camp
+a11 = fresh_api('redux', [])
+a11.profile = {'name': 'default', 'game_path': 'C:/Game', 'mods': [], 'enabled': []}
+a11._packs_cache = {'redux/base': {'camp': 'redux', 'name': 'base', 'tier': 'base', 'load_order': 1}}
+a11._get_packs = lambda tok=None: a11._packs_cache
+a11._fork_unit_overlay = lambda c, u: (None, None)
+a11._download_dir = lambda: Path(tempfile.gettempdir())
+a11._cancel = threading.Event()
+a11._paused = threading.Event()
+with patch.object(core, 'reconstruct_camp', side_effect=OSError('write fail')):
+    _r11_err = False
+    try:
+        a11._install_one({'type': 'camp', 'repo': 'r/r', 'camp': 'redux', 'part': app.PART_BASE},
+                         Path(tempfile.gettempdir()), '')
+    except OSError:
+        _r11_err = True
+check('RL-11: при OSError в reconstruct_camp installed_base и base_files не записаны',
+      (True, False, False), (_r11_err, 'installed_base' in a11.profile, 'base_files' in a11.profile))
+
+# RL-12: отказ финального _save_profile в _install_worker / _install_set_worker -> РОВНО 1 op_end Ошибка
+for _lbl12, _is_set in (('install', False), ('install_set', True)):
+    a12 = _mk_inst_api([{'type': 'unit', 'name': 'U1'}])
+    a12._install_one = lambda *a, **k: {'ok': True}
+    _save_cnt12 = {'n': 0}
+    def _save_fail_2nd():
+        _save_cnt12['n'] += 1
+        if _save_cnt12['n'] >= 2:
+            raise PermissionError('default.json locked')
+    a12._save_profile = _save_fail_2nd
+    if _is_set:
+        a12._install_set_worker({'repo': 'r', 'tok': '', 'plan': None, 'bulk': list(a12.profile['mods'])})
+    else:
+        a12._install_worker([0])
+    ends12 = [pl for ev, pl in a12._events if ev == 'op_end']
+    check(f'RL-12 ({_lbl12}): ровно 1 op_end со статусом Ошибка, без 3-й попытки сохранения',
+          ([('Ошибка', True)], 2, False),
+          ([(e['status'], bool(e.get('error'))) for e in ends12], _save_cnt12['n'], a12.busy))
+
+# RL-13: отказ _save_profile в _apply_merge_worker не добавляет мод в _merge_applied и откатывает память
+a13 = fresh_api('redux', [])
+a13.profile['mods'] = [{'type': 'desc', 'id': 'G/M1', 'installed_version': 'v1', 'update_available': True}]
+a13.config = {}
+a13.busy = True
+a13._cancel = threading.Event()
+a13._paused = threading.Event()
+a13._merge_queue, a13._merge_failed, a13._merge_cancelled = [], [], False
+a13._merge_applied, a13._merge_total = {}, 1
+a13._updates = {'G/M1': {'camp': 'redux', 'n': 1}}
+a13._events = []
+a13._emit = lambda ev, pl=None: a13._events.append((ev, pl))
+a13._save_profile = lambda: (_ for _ in ()).throw(PermissionError('locked'))
+a13._mods_dir = lambda: Path(tempfile.gettempdir()) / 'sr_r13'
+a13._download_dir = lambda: Path(tempfile.gettempdir())
+pm13 = {'desc': {'id': 'G/M1'}, 'plan': {'id': 'G/M1', 'version_new': 'v2', 'summary': {'update': 1}},
+        'index': {}, 'target': ('profile', 0)}
+with patch.object(core, 'apply_update_plan', return_value={'written': 1, 'skipped': 0}):
+    a13._apply_merge_worker(pm13, {})
+check('RL-13: при отказе _save_profile _merge_applied пуст, _updates сохранил мод, поля откатаны',
+      ({}, True, 'v1', True, False),
+      (a13._merge_applied, 'G/M1' in a13._updates, a13.profile['mods'][0]['installed_version'],
+       a13.profile['mods'][0]['update_available'], a13.busy))
+
+# RL-14: 500 синхронных пропусков в start_merge без RecursionError + исключение до try в _apply_merge_worker
+with TemporaryDirectory() as r14_tmp:
+    a14 = fresh_api('redux', [])
+    a14.config = {}
+    a14.profile = {'name': 'default', 'game_path': r14_tmp, 'mods': [], 'enabled': []}
+    a14.busy = False
+    a14._cancel = threading.Event()
+    a14._paused = threading.Event()
+    a14._events = []
+    ev14_done = threading.Event()
+    def _emit14(ev, pl=None):
+        a14._events.append((ev, pl))
+        if ev == 'op_end':
+            ev14_done.set()
+    a14._emit = _emit14
+    a14._resolve_disk_update = lambda mid: None
+    r14 = a14.start_merge([f'd:G/M{i}' for i in range(500)])
+    check('RL-14: start_merge(500) принят и завершён без RecursionError',
+          (True, True, False, 0),
+          (r14['ok'], ev14_done.wait(timeout=10), a14.busy, len(a14._merge_queue)))
+    ends14 = [pl for ev, pl in a14._events if ev == 'op_end']
+    check('RL-14: после 500 пропусков 1 op_end Ошибка', [('Ошибка', True)],
+          [(e['status'], bool(e.get('error'))) for e in ends14])
+    # Исключение в _mods_dir() в самом начале _apply_merge_worker не оставляет busy=True
+    a14b = fresh_api('redux', [])
+    a14b.busy = True
+    a14b._cancel = threading.Event()
+    a14b._paused = threading.Event()
+    a14b._merge_queue, a14b._merge_failed, a14b._merge_cancelled = [], [], False
+    a14b._events = []
+    a14b._emit = lambda ev, pl=None: a14b._events.append((ev, pl))
+    a14b._mods_dir = lambda: (_ for _ in ()).throw(RuntimeError('boom before apply'))
+    a14b._apply_merge_worker({}, {})
+    check('RL-14: исключение до apply_update_plan сбрасывает busy и шлёт op_end',
+          (False, 1), (a14b.busy, len([pl for ev, pl in a14b._events if ev == 'op_end'])))
+
+# RL-15: два одновременных вызова install синхронизированных на выходе из _require_game -> принят ровно 1
+with TemporaryDirectory() as r15_tmp:
+    a15 = fresh_api('redux', [{'type': 'unit', 'name': 'U1'}])
+    a15.config = {}
+    a15.profile = {'name': 'default', 'game_path': r15_tmp, 'mods': [{'type': 'unit', 'name': 'U1'}], 'enabled': []}
+    a15.busy = False
+    a15._cancel = threading.Event()
+    a15._paused = threading.Event()
+    a15._events = []
+    a15._emit = lambda ev, pl=None: a15._events.append((ev, pl))
+    bar15 = threading.Barrier(2)
+    orig_req15 = app.Api._require_game.__get__(a15, app.Api)
+    def _sync_req15():
+        res = orig_req15()
+        bar15.wait(timeout=5)
+        return res
+    a15._require_game = _sync_req15
+    rel15 = threading.Event()
+    a15._install_worker = lambda idx: rel15.wait(timeout=5)
+    out15 = []
+    t15 = [threading.Thread(target=lambda: out15.append(a15.install([0]))) for _ in range(2)]
+    for t in t15: t.start()
+    for t in t15: t.join(timeout=5)
+    rel15.set()
+    check('RL-15: из двух одновременных install принят ровно 1 и отправлен 1 op_begin',
+          (1, 1),
+          (sum(1 for r in out15 if r.get('ok')), len([e for e, _ in a15._events if e == 'op_begin'])))
+
+# RL-16: ошибка записи launcher_config.json откатывает уже сохранённый профиль и память
+with TemporaryDirectory() as r16_tmp:
+    r16 = Path(r16_tmp)
+    pdir16 = r16 / 'profiles'
+    pdir16.mkdir()
+    cfile16 = r16 / 'launcher_config.json'
+    g_old16, g_new16 = r16 / 'OldGame', r16 / 'NewGame'
+    g_old16.mkdir(); g_new16.mkdir()
+    with patch.object(app, 'PROFILES_DIR', pdir16), patch.object(app, 'CONFIG_FILE', cfile16):
+        a16 = fresh_api('redux', [])
+        a16.busy = False
+        a16.current_profile = 'default'
+        a16.config = {'profiles': ['default'], 'last_profile': 'default', 'repo': 'old/repo',
+                      'forks': [{'repo': 'old/fork', 'token': 'tok'}]}
+        a16.profile = {'name': 'default', 'game_path': str(g_old16), 'mods': [], 'enabled': [], 'base': 'redux'}
+        a16._save_profile = app.Api._save_profile.__get__(a16, app.Api)
+        a16._save_config = app.Api._save_config.__get__(a16, app.Api)
+        a16._save_profile()
+        _orig_replace16 = os.replace
+        def _deny_cfg_replace(src, dst):
+            if Path(dst).name == 'launcher_config.json':
+                raise PermissionError('config locked')
+            return _orig_replace16(src, dst)
+        with patch.object(os, 'replace', side_effect=_deny_cfg_replace):
+            res16 = a16.save_settings(str(g_new16), 'new/repo', None, 'universe',
+                                      forks=[{'repo': 'f1', 'token': ''}, {'repo': 'f2', 'token': ''}])
+        disk_prof16 = json.loads((pdir16 / 'default.json').read_text(encoding='utf-8'))
+        disk_cfg16 = json.loads(cfile16.read_text(encoding='utf-8'))
+        check('RL-16: ошибка записи конфига возвращает ok=False', False, res16.get('ok'))
+        check('RL-16: профиль на диске откачен к прежнему пути', str(g_old16), disk_prof16['game_path'])
+        check('RL-16: конфиг на диске и в памяти сохранили прежние repo и forks',
+              ('old/repo', ['old/fork'], str(g_old16), 'old/repo', ['old/fork']),
+              (disk_cfg16['repo'], [f['repo'] for f in disk_cfg16['forks']],
+               a16.profile['game_path'], a16.config['repo'], [f['repo'] for f in a16.config['forks']]))
+
+# RL-23: profile_to_modcfg не сообщает missing для мода с другим регистром на диске
+with TemporaryDirectory() as r23_tmp:
+    r23_root = Path(r23_tmp) / 'Game'
+    (r23_root / 'Mods' / 'G' / 'A').mkdir(parents=True)
+    (r23_root / 'Mods' / 'G' / 'A' / 'ModuleInfo.txt').write_text('Name=A\nPriority=10\n', encoding='utf-8')
+    a23 = fresh_api('redux', [])
+    a23.profile = {'name': 'default', 'game_path': str(r23_root), 'mods': [], 'enabled': ['g/a']}
+    r23 = a23.profile_to_modcfg()
+    check('RL-23: profile_to_modcfg не помечает g/a как missing при G/A на диске',
+          (True, []), (r23['ok'], r23['missing']))
+
+# RL-25: switch_profile при busy=True возвращает явный отказ (ok=False, busy=True)
+a25 = fresh_api('redux', [])
+a25.busy = True
+a25.current_profile = 'old'
+a25.config = {'profiles': ['old', 'next'], 'last_profile': 'old'}
+a25.get_state = lambda: {'current_profile': a25.current_profile, 'profiles': ['old', 'next']}
+r25 = a25.switch_profile('next')
+check('RL-25: switch_profile при busy=True возвращает ok=False, busy=True и прежний профиль',
+      (False, True, 'old'), (r25.get('ok'), r25.get('busy'), r25.get('current_profile')))
+
+# ═══ Контрольные тесты раунда 2 (R2-1 .. R2-5) ═══
+# R2-1: сбой state/packs.json при пустом кэше не кэширует {} и прерывает strict-путь
+a_r21 = fresh_api('redux', [])
+a_r21._packs_cache = None
+a_r21._remote_gen = 1
+a_r21._repo = lambda: 'owner/repo'
+a_r21._token = lambda: None
+with patch.object(core, '_fetch_json', side_effect=RuntimeError('packs timeout')):
+    try:
+        a_r21._get_packs_strict(None)
+        r21_raised = False
+    except RuntimeError:
+        r21_raised = True
+    r21_soft = a_r21._get_packs(None)
+check('R2-1: _get_packs_strict пробрасывает сбой и не кэширует отказ в _packs_cache',
+      (True, None, {}), (r21_raised, a_r21._packs_cache, r21_soft))
+
+# R2-2: _install_one(desc) при сбое описи исправлений падает (strict=True) и не удаляет файлы
+with TemporaryDirectory() as r22_tmp:
+    a_r22 = fresh_api('redux', [])
+    a_r22._packs_cache = {'redux/fix': {'camp': 'redux', 'name': 'fix', 'tier': 'fix', 'load_order': 20}}
+    a_r22._overlay = lambda mid, src=None: ({'id': 'G/A', 'source': 'redux/main', 'files': {'code': {'Mods/G/A/ModuleInfo.txt': {'sha256': 'aa'}}, 'assets': {}}}, {})
+    a_r22._camp_fix_layers = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError('fix manifest timeout'))
+    try:
+        a_r22._install_one({'type': 'desc', 'id': 'G/A', 'source': 'redux/main'}, Path(r22_tmp), None)
+        r22_raised = False
+    except RuntimeError:
+        r22_raised = True
+    check('R2-2: _install_one(desc) прерывается при сбое описи исправлений', True, r22_raised)
+
+# R2-3: опоздавший ответ load_packs прежнего поколения _remote_gen не перезаписывает _packs_cache
+a_r23 = fresh_api('redux', [])
+a_r23._packs_cache = None
+a_r23._fixparent = {}
+a_r23._remote_gen = 1
+a_r23._repo = lambda: 'owner/repoA'
+def _stale_packs(ref, repo=None, token=None, strict=False):
+    a_r23._remote_gen = 2
+    return {'redux/main': {'camp': 'redux', 'name': 'main', 'tier': 'mod', 'fix_parent': 'base'}}
+with patch.object(core, 'load_packs', side_effect=_stale_packs):
+    a_r23._get_packs(None)
+check('R2-3: опоздавший ответ packs.json не попадает в _packs_cache и _fixparent нового поколения',
+      (None, {}), (a_r23._packs_cache, a_r23._fixparent))
+
+# R2-4: resolve_set отделяет missing_requested и _install_set_worker даёт Ошибка при отсутствующем моде
+plan_r24 = core.resolve_set([{'id': 'G/Gone'}], {}, 'owner/repo')
+check('R2-4: resolve_set возвращает missing_requested для отсутствующего выбранного мода',
+      ['G/Gone'], plan_r24.get('missing_requested'))
+with TemporaryDirectory() as r24_tmp:
+    a_r24 = fresh_api('redux', [{'type': 'desc', 'id': 'G/Gone'}])
+    a_r24.busy = True
+    a_r24._cancel = threading.Event()
+    a_r24._paused = threading.Event()
+    a_r24._events = []
+    a_r24._emit = lambda ev, pl=None: a_r24._events.append((ev, pl))
+    a_r24.profile = {'name': 'default', 'game_path': r24_tmp, 'mods': [{'type': 'desc', 'id': 'G/Gone'}], 'enabled': []}
+    a_r24._ensure_mods_dir = lambda: Path(r24_tmp) / 'Mods'
+    a_r24._install_set_worker({'plan': plan_r24, 'bulk': [], 'repo': 'owner/repo', 'tok': None})
+    r24_end = [pl for ev, pl in a_r24._events if ev == 'op_end']
+    check('R2-4: _install_set_worker при единственном missing_requested даёт Ошибка и оставляет очередь',
+          ('Ошибка', True, 1),
+          (r24_end[-1]['status'], r24_end[-1].get('error'), len(a_r24.profile['mods'])))
+
+# R2-5: clear_mods при PermissionError на чтении снимка сохраняет снимок и регистрирует failed_snapshots
+with TemporaryDirectory() as r25_tmp:
+    r25_root = Path(r25_tmp) / 'Game'
+    r25_mods = r25_root / 'Mods'
+    (r25_mods / 'G' / 'A').mkdir(parents=True)
+    locked_f = r25_mods / 'G' / 'A' / 'X.dat'
+    locked_f.write_bytes(b'data')
+    sdir25 = core._snap_dir(r25_mods)
+    sdir25.mkdir(parents=True, exist_ok=True)
+    snap25 = sdir25 / 'G__A.json'
+    snap25.write_text(json.dumps({'id': 'G/A', 'files': {'Mods/G/A/X.dat': 'aa'}}), encoding='utf-8')
+    a_r25 = fresh_api('redux', [])
+    a_r25.busy = False
+    a_r25.profile = {'name': 'default', 'game_path': str(r25_root), 'mods': [], 'enabled': []}
+    _orig_unlink25 = Path.unlink
+    _orig_read25 = Path.read_text
+    def _deny_x_unlink(self, *a, **kw):
+        if self.name == 'X.dat':
+            raise PermissionError('file locked')
+        return _orig_unlink25(self, *a, **kw)
+    def _deny_snap_read(self, *a, **kw):
+        if self.name == 'G__A.json':
+            raise PermissionError('snap locked')
+        return _orig_read25(self, *a, **kw)
+    with patch.object(Path, 'unlink', _deny_x_unlink), patch.object(Path, 'read_text', _deny_snap_read):
+        res25 = a_r25.clear_mods()
+    check('R2-5: clear_mods при PermissionError на чтении снимка сохраняет файл снимка и пишет failed_snapshots',
+          (True, ['G__A.json']), (snap25.exists(), res25.get('failed_snapshots')))
+
 print(f'\n===== ИТОГ: PASS={len(PASS)}  FAIL={len(FAIL)} =====')
 if FAIL:
     print('ПРОВАЛЫ:', FAIL); sys.exit(1)

@@ -109,6 +109,10 @@ for url, expect in (
         ('https://api.github.com.evil.example/x', None),
         ('https://evil.example/api.github.com/x', None),
         ('https://user@evil.example/x', None),
+        ('https://user@api.github.com/repos/o/r', None),
+        ('https://' + 'user' + ':' + 'pass' + '@github.com/o/r', None),
+        ('https://evil.example\\@api.github.com/x', None),
+        ('https://api.github.com\\@evil.example/x', None),
         ('not a url', None)):
     check(f'токен для {url}', expect, core._token_for(url, TOKEN))
 check('пустой токен — None и для GitHub', None, core._token_for('https://api.github.com/x', ''))
