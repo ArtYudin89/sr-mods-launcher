@@ -344,9 +344,18 @@ CHANGELOG.md            история версий
 Copyright (C) 2026 ArtYudin89.
 
 Что это значит на практике: берёте код или собираете свою сборку лаунчера — открывайте
-исходники своей версии на тех же условиях. Исходники релизной сборки лежат прямо в
-репозитории (`SRModsLauncher-source.zip` и дерево `webui/`), так что требование GPL об
-исходном коде для распространяемых `.exe` выполнено.
+исходники своей версии на тех же условиях. Исходники каждого выпуска доступны по соответствующей
+[метке `vX.Y.Z`](https://github.com/ArtYudin89/sr-mods-launcher/tags).
+
+### Сторонние компоненты
+
+[Уведомления и лицензии](webui/THIRD_PARTY_NOTICES.txt) входят в сборку. Их собирает
+`webui/make_notices.py` из окружения сборки и файлов в `webui/licenses/`.
+В состав входят CPython, OpenSSL, libffi, WebView2 SDK, Python-пакеты и шрифт Golos.
+
+This product includes software developed by the OpenSSL Project for use in the
+OpenSSL Toolkit (http://www.openssl.org/). This product includes cryptographic software
+written by Eric Young (eay@cryptsoft.com) and software written by Tim Hudson (tjh@cryptsoft.com).
 
 Лицензия покрывает **только код лаунчера**. Она **не покрывает** моды, их ассеты и
 ресурсы самой игры: моды принадлежат своим авторам, ресурсы игры — правообладателям.

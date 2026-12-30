@@ -470,6 +470,7 @@ def _parallel_fetch_extract(need, mods_dir, tmp, resolver, log,
                     for sh, targets in shamap.items():
                         data = z.read(sh)
                         for relpath, _kind in targets:
+                            _check_cancel(should_cancel)
                             where, rel = install_route(relpath)
                             if where is None:            # мусор инсталлятора — пропустить
                                 continue
@@ -494,7 +495,7 @@ def _parallel_fetch_extract(need, mods_dir, tmp, resolver, log,
             f.cancel()
         raise
     finally:
-        ex.shutdown(wait=True)                        # дождаться/завершить потоки
+        ex.shutdown(wait=True, cancel_futures=True)
         with created_lock:
             leftovers = list(created_paths)
         for p in leftovers:                           # подчистить временные части
@@ -729,49 +730,75 @@ def install_verified_zip(zip_path, mods_dir, expected_sha256, should_cancel, doc
 # ---------------------------------------------------------------------------
 
 def mod_key(relpath):
-    """Идентичность мода по пути: каталог мода после последнего 'Mods'.
-    'Mods/<Кат>/<Имя>/DATA|CFG/...' -> 'Кат/Имя'; файл прямо в корне мода
-    ('Mods/<Кат>/<Имя>/ModuleInfo.txt') -> тоже 'Кат/Имя' (имя файла отбрасывается);
-    вне Mods/ -> '_base'."""
-    parts = relpath.replace('\\', '/').split('/')
-    idxs = [i for i, p in enumerate(parts) if p.lower() == 'mods']
-    if not idxs:
-        return '_base'
-    key = []
-    for seg in parts[idxs[-1] + 1:-1]:        # без последнего сегмента (имя файла)
-        if seg.lower() in ('data', 'cfg'):
-            break
-        key.append(seg)
-    return '/'.join(key) if key else '_base'
+    """Fallback for manifests without ModuleInfo. Ignore installer-only files."""
+    where, rel = install_route(relpath)
+    if where == 'root':
+        return BASE_MOD
+    if not rel:
+        return None
+    parts = rel.split('/')[:-1]
+    for i, part in enumerate(parts):
+        if part.lower() in ('cfg', 'data') and i:
+            return '/'.join(parts[:i])
+    return '/'.join(parts) or None
 
 
-def mod_keyer(relpaths):
-    """relpath -> мод с учётом корней модов. Мод — папка с ModuleInfo.txt (так его видит
-    каталог агрегатора), а mod_key режет путь только на DATA/CFG: файлы в прочих
-    подпапках мода (Native с DLL у SolUtilities, Matrix у PBEngine, Music у MusicRevolt)
-    он считал отдельными «модами». Тогда установка одного мода из пака, выбранная версия
-    мода и «убрать из сборки» отрывали эти файлы от их мода. Корни — по ModuleInfo.txt
-    среди relpaths; файл вне всех корней (или опись без ModuleInfo) — прежний mod_key."""
+def mod_keyer(relpaths, *, mods_dir=None, snap_dir=None):
+    """Find the nearest ModuleInfo directory in install space, across wrappers."""
     roots = {}
     for rp in relpaths:
-        if rp.replace('\\', '/').rsplit('/', 1)[-1].lower() == 'moduleinfo.txt':
-            mk = mod_key(rp)
-            if mk != BASE_MOD:
-                roots.setdefault(mk.lower(), mk)
-    if not roots:
+        where, rel = install_route(rp)
+        if where == 'mods' and rel.lower().endswith('/moduleinfo.txt'):
+            root = rel.rsplit('/', 1)[0]
+            roots.setdefault(root.lower(), root)
+    if not roots and mods_dir is None:
         return mod_key
+    installed = {}
 
     def mod_of(relpath):
-        mk = mod_key(relpath)
-        if mk == BASE_MOD:
-            return mk
-        parts = mk.split('/')
-        for n in range(len(parts), 0, -1):      # ближайший корень вверх по пути
-            hit = roots.get('/'.join(parts[:n]).lower())
-            if hit:
-                return hit
-        return mk
+        where, rel = install_route(relpath)
+        if where == 'mods':
+            while '/' in rel:
+                rel = rel.rsplit('/', 1)[0]
+                hit = roots.get(rel.lower())
+                if hit:
+                    return hit
+            if mods_dir is not None:
+                mods_root = Path(mods_dir)
+                # Standalone overlays often omit ModuleInfo, even for Music/Native.
+                _, rel = install_route(relpath)
+                while '/' in rel:
+                    rel = rel.rsplit('/', 1)[0]
+                    if rel not in installed:
+                        installed[rel] = ((mods_root / rel / 'ModuleInfo.txt').is_file()
+                                          or snapshot_path(mods_root, rel, snap_dir).is_file())
+                    if installed[rel]:
+                        return rel
+        return mod_key(relpath)
     return mod_of
+
+
+def _refresh_mod_snapshots(mods_dir, installed, mod_of, snap_dir, complete_roots):
+    """Replace complete baselines. Only amend existing ones for partial installs."""
+    groups = {}
+    for rp, sha in installed.items():
+        key = _route_key(rp)
+        if key and key[0] == 'mods':
+            mid = mod_of(rp)
+            if mid:
+                groups.setdefault(mid, {})[key] = (rp, sha)
+    for mid, updates in groups.items():
+        old = load_install_snapshot(mods_dir, mid, snap_dir) or {}
+        files = {}
+        if mid.lower() not in complete_roots:
+            if not old:
+                continue
+            files = {rp: sha for rp, sha in old.get('files', {}).items()
+                     if _route_key(rp) not in updates}
+        files.update(updates.values())
+        if files != old.get('files'):
+            save_install_snapshot(mods_dir, mid, old.get('version'), files,
+                                  source=old.get('source'), snap_dir=snap_dir)
 
 
 def _load_manifest(repo, path, token):
@@ -785,14 +812,14 @@ def _load_manifest(repo, path, token):
         raise
 
 
-def list_unit_mods(repo, camp, unit, token):
+def list_unit_mods(repo, camp, unit, token, *, mods_dir=None, snap_dir=None):
     """Список mod_key, доступных в юните (по code+asset манифестам), для выбора в GUI.
     '_base' (общие файлы игры) идёт первым, если есть."""
     rels = []
     for kind in ('code', 'assets'):
         rels += list(_load_manifest(repo, f'mods/{camp}/{unit}/{kind}.manifest.json', token))
-    mod_of = mod_keyer(rels)
-    mods = {mod_of(relpath) for relpath in rels}
+    mod_of = mod_keyer(rels, mods_dir=mods_dir, snap_dir=snap_dir)
+    mods = {mod_of(relpath) for relpath in rels} - {None}
     base = ['_base'] if '_base' in mods else []
     return base + sorted(m for m in mods if m != '_base')
 
@@ -800,7 +827,8 @@ def list_unit_mods(repo, camp, unit, token):
 def reconstruct_unit(repo, camp, unit, mods_dir, token, progress_cb=None,
                      log=print, tmp_dir=None, dry_run=False, mod=None, should_cancel=None,
                      part_cb=None, byte_cb=None, sha_sink=None, skip_present=False,
-                     fork_files=None, fork_index=None, chunk_cb=None, vlog=None, skip_mods=None):
+                     fork_files=None, fork_index=None, chunk_cb=None, vlog=None, skip_mods=None,
+                     snap_dir=None, is_fix=False):
     """Собрать юнит (или один мод mod=mod_key) из HF: код И ассеты берутся из
     content-addressed чанков asset_index по code.manifest + assets.manifest.
     mod=None -> весь юнит; mod='Кат/Имя' или '_base' -> только этот мод.
@@ -834,7 +862,8 @@ def reconstruct_unit(repo, camp, unit, mods_dir, token, progress_cb=None,
 
     # Эффективный набор файлов пака: основной + наложение форков (переопределение
     # существующих путей и добавление файлов форка к модам этого пака).
-    mod_of = mod_keyer(list(code_man) + list(asset_man))
+    mod_of = mod_keyer(list(code_man) + list(asset_man) + list(fork_files or ()),
+                       mods_dir=mods_dir, snap_dir=snap_dir)
     eff = {}    # relpath -> (sha256, kind)
     for kind, man in (('code', code_man), ('asset', asset_man)):
         for relpath, meta in man.items():
@@ -851,24 +880,30 @@ def reconstruct_unit(repo, camp, unit, mods_dir, token, progress_cb=None,
     # Попутно считаем файлы ПО МОДАМ: это единицы, понятные читателю лога.
     need = {}    # chunk -> {sha256: [(relpath, kind), ...]}
     per_mod = {}                 # mod_key -> [файлов всего, файлов к скачиванию]
-    for relpath, (sh, kind) in eff.items():
+    installed = {}
+    copies = best_copies({rp: code_man.get(rp) or asset_man.get(rp) for rp in eff},
+                         fork_files or ())
+    for relpath in copies:
+        sh, kind = eff[relpath]
+        if mod is not None and mod_of(relpath) != mod:
+            continue
         if skip_mods and mod_of(relpath) in skip_mods:
             continue
-        if install_route(relpath)[0] is not None:
-            row = per_mod.setdefault(mod_of(relpath), [0, 0])
+        mk = mod_of(relpath)
+        row = per_mod.setdefault(mk, [0, 0]) if mk else None
+        if row:
             row[0] += 1
-        else:
-            row = None           # мусор инсталлятора — на диск не ляжет, не считаем
         if skip_present:
             _check_cancel(should_cancel)
             if _on_disk_ok(relpath, sh):
+                installed[relpath] = sh
                 stats['skipped'] += 1
                 continue
         b = index['blobs'].get(sh)
         if not b:
             stats['missing'] += 1
             continue
-        if row is not None:
+        if row:
             row[1] += 1
         need.setdefault(b['chunk'], {}).setdefault(sh, []).append((relpath, kind))
 
@@ -894,7 +929,7 @@ def reconstruct_unit(repo, camp, unit, mods_dir, token, progress_cb=None,
         return stats
     prog = ModProgress(log, vlog, key=mod_of)
     prog.plan({mk: (camp, tot, nd) for mk, (tot, nd) in per_mod.items()
-               if mk != BASE_MOD})
+               if mk and mk != BASE_MOD})
     base_row = per_mod.get(BASE_MOD)
     if base_row and base_row[1]:
         log(f'Базовые файлы игры (движок): к скачиванию {base_row[1]} файлов.')
@@ -914,10 +949,20 @@ def reconstruct_unit(repo, camp, unit, mods_dir, token, progress_cb=None,
                 raise RuntimeError(f'часть {chunk}: нет ссылки/релиза')
             download_asset(casset, token, cpath, pcb, sc, bcb)
 
-    _parallel_fetch_extract(need, mods_dir, tmp, resolve, log,
-                            should_cancel=should_cancel, part_cb=part_cb, byte_cb=byte_cb,
-                            sha_sink=sha_sink, chunk_cb=chunk_cb,
-                            written_cb=prog.file_written)
+    def written(rp):
+        installed[rp] = eff[rp][0]
+        prog.file_written(rp)
+
+    complete_roots = set()
+    try:
+        _parallel_fetch_extract(need, mods_dir, tmp, resolve, log,
+                                should_cancel=should_cancel, part_cb=part_cb, byte_cb=byte_cb,
+                                sha_sink=sha_sink, chunk_cb=chunk_cb, written_cb=written)
+        if not stats['missing'] and not is_fix:
+            complete_roots = _mod_roots(installed)
+    finally:
+        # Even cancellation may leave a subset of files successfully installed.
+        _refresh_mod_snapshots(mods_dir, installed, mod_of, snap_dir, complete_roots)
     prog.finish()
     log(f'Готово: скачано файлов — {dl}.' if dl
         else 'Готово: всё уже стояло как надо, качать ничего не пришлось.')
@@ -928,7 +973,7 @@ def reconstruct_unit(repo, camp, unit, mods_dir, token, progress_cb=None,
 def reconstruct_camp(repo, camp, units, mods_dir, token, log=print, tmp_dir=None,
                      should_cancel=None, part_cb=None, byte_cb=None, sha_sink=None,
                      dry_run=False, chunk_cb=None, mod_sources=None, skip_mods=None,
-                     vlog=None):
+                     vlog=None, snap_dir=None):
     """Установить ВЕСЬ лагерь одним идемпотентным проходом (обёртка над reconstruct_multi:
     все юниты одного лагеря camp). См. reconstruct_multi. Прунинг не включаем — лагерь и так
     ставится полным набором, а per-мод сироты чистит install_descriptor."""
@@ -936,7 +981,8 @@ def reconstruct_camp(repo, camp, units, mods_dir, token, log=print, tmp_dir=None
     return reconstruct_multi(repo, umulti, mods_dir, token, log=log, tmp_dir=tmp_dir,
                              should_cancel=should_cancel, part_cb=part_cb, byte_cb=byte_cb,
                              sha_sink=sha_sink, dry_run=dry_run, chunk_cb=chunk_cb,
-                             mod_sources=mod_sources, skip_mods=skip_mods, vlog=vlog)
+                             mod_sources=mod_sources, skip_mods=skip_mods, vlog=vlog,
+                             snap_dir=snap_dir)
 
 
 def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
@@ -1013,7 +1059,9 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
         raw.append((u, code_man, asset_man))
     # корни модов — по ModuleInfo.txt всех паков набора: у пака исправлений своего
     # ModuleInfo обычно нет, а его файлы принадлежат моду из основного пака
-    mod_of = mod_keyer([rp for _u, cm, am in raw for rp in list(cm) + list(am)])
+    mod_of = mod_keyer((rp for u, cm, am in raw
+                        for group in (cm, am, u.get('fork_files') or {}) for rp in group),
+                       mods_dir=mods_dir, snap_dir=snap_dir)
 
     loaded = []         # [(u, {relpath: (sha, kind)})]
     provided = {}       # мод -> {'camp/unit', …}
@@ -1055,6 +1103,7 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
     for u, umap, umtime in loaded:
         _check_cancel(should_cancel)
         cu, unit = u['camp'], u['unit']
+        umod = u.get('mod')
         label = f'{cu}/{unit}'
         pinned_skipped = 0
         if pins:
@@ -1066,7 +1115,9 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
                     continue
                 keep[relpath] = val
             umap = keep
-        ff = u.get('fork_files')
+        ff = {rp: item for rp, item in (u.get('fork_files') or {}).items()
+              if (umod is None or mod_of(rp) == umod) and mod_of(rp) not in skip
+              and label in pins.get(mod_of(rp), (label,))}
         forked = set()
         forked_rkeys = set()
         if ff:
@@ -1124,16 +1175,20 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
     need = {}           # chunk -> {sha: [(relpath, kind), ...]}
     per_mod = {}        # mod_key -> [сборка, файлов всего, файлов к скачиванию]
     missing_rps = []
+    installed = {}
     for info in eff.values():
         _check_cancel(should_cancel)
         sh, kind, relpath = info['sha'], info['kind'], info['relpath']
         # счёт по модам — единицы, понятные читателю лога (см. ModProgress)
-        row = per_mod.setdefault(mod_of(relpath), [info.get('camp'), 0, 0])
-        row[1] += 1
+        mk = mod_of(relpath)
+        row = per_mod.setdefault(mk, [info.get('camp'), 0, 0]) if mk else None
+        if row:
+            row[1] += 1
         # сверяем по фактическому пути победителя (relpath)
         wr, real_rel = install_route(relpath)
         tgt = (mods_dir if wr == 'mods' else mods_dir.parent) / real_rel
         if tgt.is_file() and file_sha256(tgt) == sh:
+            installed[relpath] = sh
             stats['skipped'] += 1
             continue
         b = index['blobs'].get(sh)
@@ -1141,7 +1196,8 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
             stats['missing'] += 1
             missing_rps.append(relpath)
             continue
-        row[2] += 1
+        if row:
+            row[2] += 1
         need.setdefault(b['chunk'], {}).setdefault(sh, []).append((relpath, kind))
 
     if stats['skipped']:
@@ -1165,7 +1221,7 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
         return stats
     prog = ModProgress(log, vlog, key=mod_of)
     prog.plan({mk: (camp, tot, nd) for mk, (camp, tot, nd) in per_mod.items()
-               if mk != BASE_MOD})
+               if mk and mk != BASE_MOD})
     base_row = per_mod.get(BASE_MOD)
     if base_row and base_row[2]:
         log(f'Базовые файлы игры (движок): к скачиванию {base_row[2]} файлов.')
@@ -1184,10 +1240,23 @@ def reconstruct_multi(repo, units, mods_dir, token, log=print, tmp_dir=None,
                 raise RuntimeError(f'часть {chunk}: нет ссылки/релиза')
             download_asset(casset, token, cpath, pcb, sc, bcb)
 
-    _parallel_fetch_extract(need, mods_dir, tmp, resolve, log,
-                            should_cancel=should_cancel, part_cb=part_cb, byte_cb=byte_cb,
-                            sha_sink=sha_sink, chunk_cb=chunk_cb,
-                            written_cb=prog.file_written)
+    def written(rp):
+        installed[rp] = eff[_route_key(rp)]['sha']
+        prog.file_written(rp)
+
+    complete_roots = set()
+    try:
+        _parallel_fetch_extract(need, mods_dir, tmp, resolve, log,
+                                should_cancel=should_cancel, part_cb=part_cb, byte_cb=byte_cb,
+                                sha_sink=sha_sink, chunk_cb=chunk_cb, written_cb=written)
+        if not stats['missing'] and len(raw) == len(units):
+            complete_roots = _mod_roots(rp for u, cm, am in raw
+                                        if not is_fix_tier(u.get('tier')) and not u.get('fix_parent')
+                                        for manifest in (cm, am) for rp in manifest)
+            complete_roots.intersection_update(_mod_roots(installed))
+    finally:
+        # Even cancellation may leave a subset of files successfully installed.
+        _refresh_mod_snapshots(mods_dir, installed, mod_of, snap_dir, complete_roots)
     prog.finish()
     # прунинг сирот слитого набора (п.10): файлы прошлого снимка набора, которых нет в
     # новом eff, — только модовые и только если disk-sha == снимку (правки игрока целы).
@@ -2569,14 +2638,21 @@ def install_descriptor(desc, mods_dir, index, token=None, progress_cb=None,
     tmp.mkdir(parents=True, exist_ok=True)
     files = desc.get('files', {})
     stats = {'id': desc.get('id'), 'code_files': 0, 'asset_files': 0,
-             'chunks': [], 'missing': 0}
+             'chunks': [], 'missing': 0, 'skipped': 0}
     need = {}    # chunk -> {sha256: [(relpath, kind)]}
     missing_rps = []
     for kind in ('code', 'assets'):
         for relpath, meta in files.get(kind, {}).items():
-            if install_route(relpath)[0] is None:
+            _check_cancel(should_cancel)
+            target = install_target(relpath, mods_dir)
+            if target is None:
                 continue
             sh = meta['sha256']
+            # The disk index rounds mtime to seconds. Verify same-size edits too.
+            if (target.is_file() and meta.get('size') in (None, target.stat().st_size)
+                    and file_sha256(target) == sh):
+                stats['skipped'] += 1
+                continue
             b = index['blobs'].get(sh)
             if not b:
                 stats['missing'] += 1
@@ -2908,7 +2984,7 @@ def fetch_blobs(index, shas, token, tmp, log=print, progress_cb=None, should_can
             f.cancel()
         raise
     finally:
-        ex.shutdown(wait=True)
+        ex.shutdown(wait=True, cancel_futures=True)
         with created_lock:
             leftovers = list(created_paths)
         for p in leftovers:

@@ -3,7 +3,12 @@
 #   pyinstaller webui/SRModsLauncher.spec   (из корня репозитория)
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('web', 'web'), ('Icon.ico', '.')]   # фронт (HTML/CSS/JS) + иконка → _MEIPASS
+import sys
+sys.path.insert(0, SPECPATH)
+import make_notices
+
+make_notices.generate()
+datas = [('web', 'web'), ('Icon.ico', '.'), ('THIRD_PARTY_NOTICES.txt', '.')]   # фронт (HTML/CSS/JS) + иконка → _MEIPASS
 binaries = []
 hiddenimports = ['launcher_core', 'embedded_secrets', 'clr', 'requests']
 
@@ -24,6 +29,7 @@ a = Analysis(
     excludes=['tkinter'],           # старый GUI в новый exe не тащим
     noarchive=False,
 )
+make_notices.check_analysis([*a.pure, *a.binaries, *a.datas])
 pyz = PYZ(a.pure)
 
 exe = EXE(

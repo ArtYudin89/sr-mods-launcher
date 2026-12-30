@@ -3275,12 +3275,177 @@ try:
     check('T125/RL-11: reconstruct_multi учёл missing=1', 1, _st125['missing'])
     check_false('T125/RL-11: missing-файл не появился на диске', (_m125 / 'G/M/ModuleInfo.txt').exists())
     _sn125 = core.load_install_snapshot(_m125, '__bulk_merge__', snap_dir=_s125)
+    check('T125: missing module info cannot establish a baseline', None,
+          core.load_install_snapshot(_m125, 'G/M', _s125))
     check_false('T125/RL-11: missing-файл НЕ записан в снимок __bulk_merge__',
                 'Mods/G/M/ModuleInfo.txt' in (_sn125 or {}).get('files', {}))
     check('T125/RL-11: фактически установленный файл есть в снимке', _sh_ok125,
           (_sn125 or {}).get('files', {}).get('Mods/G/M/Ok.dat'))
 finally:
     shutil.rmtree(_w30, ignore_errors=True)
+
+def test_bulk_baseline(mode):
+    import zipfile
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        mods, snaps = root / 'Mods', root / 'snap'
+        mid = 'G/Mod'
+        rel = mid + '/Music/X/a.dat'
+        raw = 'X_unpacked/{app}/' + rel
+        info = '{app}/G/Mod/ModuleInfo.txt'
+        a, b, c = [hashlib.sha256(x).hexdigest() for x in (b'A', b'B', b'C')]
+        previous = {'Mods/' + rel: a, 'Mods/G/Mod/obsolete.dat': a}
+        core.save_install_snapshot(mods, mid, 'A', previous, 'c/one', snaps)
+        index = {'blobs': {b: {'chunk': 'zip'}}, 'chunks': {'zip': {'url': 'local'}}}
+        def fetch(repo, path, token):
+            if path.startswith('state/'):
+                return json.dumps(index).encode()
+            files = {}
+            if path.endswith('/code.manifest.json'):
+                files = {info: {'sha256': b}, raw: {'sha256': c if '/other/' in path else b},
+                         '{app}/G/Skip/ModuleInfo.txt': {'sha256': b},
+                         '{tmp}/ignored.txt': {'sha256': b}}
+            return json.dumps({'files': files}).encode()
+        def download(url, token, dest, *args):
+            with zipfile.ZipFile(dest, 'w') as archive:
+                archive.writestr(b, b'B')
+        options = dict(snap_dir=snaps, log=lambda *_: None)
+        units = [{'camp': 'c', 'unit': unit} for unit in ('one', 'other')]
+        with patch.object(core, 'repo_file_bytes', side_effect=fetch), \
+                patch.object(core, 'download_url', side_effect=download) as dl:
+            check(mode + ' list', [mid, 'G/Skip'], core.list_unit_mods('r', 'c', 'one', None))
+            if mode == 'unit':
+                target = mods / rel
+                target.parent.mkdir(parents=True)
+                target.write_bytes(b'A')
+                first = mods / mid / 'ModuleInfo.txt'
+                try:
+                    core.reconstruct_unit('r', 'c', 'one', mods, None, mod=mid,
+                                          should_cancel=first.exists, **options)
+                except core.OperationCancelled:
+                    pass
+                check('partial install leaves second file alone', b'A', target.read_bytes())
+                check('partial install updates only first baseline', {info: b, **previous},
+                      core.load_install_snapshot(mods, mid, snaps)['files'])
+            if mode == 'unit':
+                core.reconstruct_unit('r', 'c', 'one', mods, None, mod=mid, **options)
+            else:
+                args = ('r', 'c') if mode == 'camp' else ('r',)
+                getattr(core, 'reconstruct_' + mode)(*args, units, mods, None,
+                    mod_sources={mid: {'c/one'}}, skip_mods={'G/Skip'}, **options)
+            check(mode + ' nested data', b'B', (mods / rel).read_bytes())
+            check(mode + ' skip', False, (mods / 'G/Skip').exists())
+            snap = core.load_install_snapshot(mods, mid, snaps)
+            base = {core.install_relpath(rp): sha for rp, sha in snap['files'].items()}
+            check(mode + ' exact snapshot', {raw: b, info: b}, snap['files'])
+            check(mode + ' metadata retained', ('A', 'c/one'), (snap['version'], snap['source']))
+            game = TempGame()
+            try:
+                source = 'redux/one'
+                api = game.fresh_api(catalog={mid: {'name': mid, 'default_source': source,
+                                                   'variants': [{'source': source}]}},
+                                     packs={source: {'camp': 'redux', 'name': 'one', 'tier': 'mod'}})
+                api.profile['game_path'] = str(root)
+                rows = api.get_unit_mods('redux', 'one')['mods']
+                check(mode + ' UI keys', [mid, 'G/Skip'], [row['key'] for row in rows])
+                api.profile['mods'] = [{'type': 'unit', 'camp': 'redux', 'unit': 'one', 'mod': mid}]
+                check(mode + ' mod does not select engine', None, api._profile_base_camp())
+                with patch.object(core, '_snap_dir', return_value=snaps), \
+                        patch.object(core, 'load_chunk_index', return_value={'blobs': {b: {}, c: {}}}):
+                    for remote, count in ((b, 0), (c, 1)):
+                        api._pub_cache_all = [(source, {**base, rel: remote})]
+                        check_true(mode + ' start check', api.check_updates()['ok'])
+                        check_true(mode + ' finish check', wait_idle(api))
+                        check(mode + ' UI updates', count, api._updates.get(mid, {}).get('n', 0))
+            finally:
+                game.cleanup()
+            check(mode + ' B detection', 0, core.plan_actionable_sha(base, base, base))
+            check(mode + ' C detection', 1, core.plan_actionable_sha({**base, rel: c}, base, base))
+            desc = {'id': mid, 'files': {'code': {'Mods/' + rel: {'sha256': c}, info: {'sha256': b}}}}
+            result = core.plan_update_merge(desc, mods, index, **options)
+            check(mode + ' C plan', ['unchanged', 'update'], sorted(x['status'] for x in result['actions']))
+            desc['files']['code']['Mods/' + rel]['sha256'] = b
+            dep = {'id': 'G/Dep', 'files': {'assets': {'Mods/G/Dep/d.dat': {'sha256': b}}}}
+            plan = {'order': ['G/Dep', mid], 'mods': {'G/Dep': dep, mid: desc}}
+            with patch.object(core, '_snap_dir', return_value=snaps):
+                dl.reset_mock()
+                core.install_set(plan, mods, index, log=lambda *_: None)
+                check(mode + ' only new dependency', 1, dl.call_count)
+                dl.reset_mock()
+                with patch.object(Path, 'write_bytes', side_effect=AssertionError('rewrite')):
+                    again = core.install_set(plan, mods, index, log=lambda *_: None)
+                check(mode + ' repeat', (0, 1, 2), (dl.call_count, again['G/Dep']['skipped'], again[mid]['skipped']))
+                (mods / rel).write_bytes(b'A')
+                core.install_set(plan, mods, index, log=lambda *_: None)
+                check(mode + ' same size edit repaired', (1, b'B'), (dl.call_count, (mods / rel).read_bytes()))
+
+
+for bulk_mode in ('unit', 'multi', 'camp'):
+    test_bulk_baseline(bulk_mode)
+
+
+def test_standalone_overlay():
+    import zipfile
+    with tempfile.TemporaryDirectory() as folder:
+        root = Path(folder)
+        mods, snaps = root / 'Mods', root / 'snap'
+        mid, info = 'G/Mod', 'Mods/G/Mod/ModuleInfo.txt'
+        raw, other = 'Mods/G/Mod/Native/X.dll', 'Mods/G/Mod/other.dat'
+        a, b = [hashlib.sha256(x).hexdigest() for x in (b'A', b'B')]
+        (mods / mid).mkdir(parents=True)
+        (root / other).write_bytes(b'A')
+        files = {raw: {'sha256': b}, 'Mods/readme.txt': {'sha256': b}}
+        index = {'blobs': {b: {'chunk': 'zip'}}, 'chunks': {'zip': {'url': 'local'}}}
+        def download(url, token, dest, *args):
+            with zipfile.ZipFile(dest, 'w') as archive:
+                archive.writestr(b, b'B')
+        def fetch(repo, path, token):
+            if path.startswith('state/'):
+                return json.dumps(index).encode()
+            return json.dumps({'files': files if path.endswith('/code.manifest.json') else {}}).encode()
+        logs = []
+        options = dict(snap_dir=snaps, log=logs.append, vlog=logs.append)
+        with patch.object(core, 'repo_file_bytes', side_effect=fetch), \
+                patch.object(core, 'download_url', side_effect=download):
+            core.reconstruct_unit('r', 'c', 'fix', mods, None, **options)
+            check('overlay without metadata creates no baseline', [], list(snaps.glob('*.json')))
+            desc = {'id': mid, 'files': {'code': {other: {'sha256': b}}}}
+            plan = core.plan_update_merge(desc, mods, index, snap_dir=snaps, log=logs.append)
+            check('overlay does not default to mine', (False, 'theirs'),
+                  (plan['has_snapshot'], core.default_decision(plan['actions'][0]['status'], plan['has_snapshot'])))
+            core.save_install_snapshot(mods, mid, 'v1', {other: a}, 'c/base', snaps)
+            check('overlay picker and installer agree on nested root', [mid],
+                  core.list_unit_mods('r', 'c', 'fix', None, mods_dir=mods, snap_dir=snaps))
+            core.reconstruct_unit('r', 'c', 'fix', mods, None, mod=mid, **options)
+            check('nested overlay uses existing snapshot', {other: a, raw: b},
+                  core.load_install_snapshot(mods, mid, snaps)['files'])
+            check('no Native snapshot', None, core.load_install_snapshot(mods, mid + '/Native', snaps))
+            files[info] = {'sha256': b}
+            new_snaps = root / 'fresh'
+            (root / raw).unlink()
+            cancelled = False
+            try:
+                core.reconstruct_unit('r', 'c', 'base', mods, None, snap_dir=new_snaps,
+                                      should_cancel=(root / raw).exists, log=logs.append)
+            except core.OperationCancelled:
+                cancelled = True
+            check('cancel after first actual write', (True, True, False),
+                  (cancelled, (root / raw).exists(), (root / info).exists()))
+            check('cancel creates no baseline', None, core.load_install_snapshot(mods, mid, new_snaps))
+            core.reconstruct_unit('r', 'c', 'fix', mods, None, is_fix=True, snap_dir=new_snaps,
+                                  log=logs.append)
+            check('fix with ModuleInfo creates no baseline', None,
+                  core.load_install_snapshot(mods, mid, new_snaps))
+            (mods / 'readme.txt').unlink()
+            core.reconstruct_multi('r', [{'camp': 'c', 'unit': 'base'}], mods, None,
+                                   snap_dir=new_snaps, log=logs.append, vlog=logs.append)
+            check('complete install establishes baseline', {info: b, raw: b},
+                  core.load_install_snapshot(mods, mid, new_snaps)['files'])
+            check('Mods/readme.txt installed', b'B', (mods / 'readme.txt').read_bytes())
+            check('root file never logged as None', [], [line for line in logs if '✔ None' in line])
+
+
+test_standalone_overlay()
 
 # ═══════════════════════════════════════════════
 #  Итог

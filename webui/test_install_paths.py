@@ -147,6 +147,15 @@ with tempfile.TemporaryDirectory() as _d:
     check('запись с буквой диска пропущена', False,
           any(p.name == 'pwned.dll' for p in _root.rglob('*')))
 
+for prefix in ('{app}/', 'X_unpacked/', 'X_unpacked/{app}/Mods/', ''):
+    root = prefix + 'Global/Fairan'
+    owner = core.mod_keyer([root + '/ModuleInfo.txt'])
+    check('manifest root ' + prefix, 'Global/Fairan', core.mod_key(root + '/ModuleInfo.txt'))
+    check('nested ' + prefix, 'Global/Fairan', owner(root + '/Music/Tracks/a.ogg'))
+    check('cross-wrapper ' + prefix, 'Global/Fairan', owner('Mods/global/Fairan/Native/X.dll'))
+check('discarded file', None, core.mod_key('{tmp}/x.dll'))
+check('single folder', 'ShadePastMusic', core.mod_key('A_unpacked/ShadePastMusic/CFG/a.dat'))
+
 print(f'\n===== ИТОГ: PASS={len(PASS)}  FAIL={len(FAIL)} =====')
 if FAIL:
     print('ПРОВАЛЫ:', FAIL)

@@ -376,7 +376,7 @@ check('добавлен base-пак целиком → предупрежден�
 
 print('\n=== «Базовые файлы игры»: имя в UI и маршрут установки ===')
 a = fresh_api('redux'); a._repo = lambda: 'x/y'
-app.core.list_unit_mods = lambda repo, camp, unit, tok: ['_base', 'Cat/ModA']
+app.core.list_unit_mods = lambda repo, camp, unit, tok, *, mods_dir=None: ['_base', 'Cat/ModA']
 rows = a.get_unit_mods('redux', 'redux_base_installer')['mods']
 check('служебный ключ сохранён', '_base', rows[0]['key'])
 check('в списке — человеческое имя', app.BASE_MOD_LABEL, rows[0]['name'])
@@ -824,7 +824,7 @@ check('не пишут: мод из каталога и мод пака по о�
 a = fresh_api('redux'); a._repo = lambda: 'x/y'; a._packs_cache = packs_addon()
 a._token = lambda: ''
 _orig_lum = core.list_unit_mods
-core.list_unit_mods = lambda repo, camp, unit, tok: [app.BASE_MOD, 'Solar/SolMapZoom']
+core.list_unit_mods = lambda repo, camp, unit, tok, *, mods_dir=None: [app.BASE_MOD, 'Solar/SolMapZoom']
 try:
     um = a.get_unit_mods('shared', 'solar')['mods']
     check('у пака по выбору «_base» — файлы игры пака', app.ADDON_FILES_TITLE, um[0]['name'])
@@ -1944,6 +1944,106 @@ with TemporaryDirectory() as r25_tmp:
         res25 = a_r25.clear_mods()
     check('R2-5: clear_mods при PermissionError на чтении снимка сохраняет файл снимка и пишет failed_snapshots',
           (True, ['G__A.json']), (snap25.exists(), res25.get('failed_snapshots')))
+
+def test_close_while_paused():
+    api = fresh_api()
+    entered = threading.Event()
+    finished = threading.Event()
+    with TemporaryDirectory() as base, patch.dict(app.os.environ, LOCALAPPDATA=base):
+        tmp = api._download_dir()
+        def fetch(chunk, path, cancel, *args):
+            api._paused.set()
+            entered.set()
+            app.core._check_cancel(cancel)
+        def worker():
+            try:
+                app.core._parallel_fetch_extract({str(i): {} for i in range(12)}, tmp, tmp,
+                    fetch, print, should_cancel=api.should_cancel, workers=1)
+            except app.core.OperationCancelled:
+                finished.set()
+        api._start_worker(worker)
+        check('close: active download', True, entered.wait(3))
+        api._on_closing()
+        api._finish_close()
+        check('close: unpaused and cancelled', (False, True), (api.is_paused(), api.should_cancel()))
+        check('close: workers stopped', (True, False, False),
+              (finished.is_set(), any(t.is_alive() for t in api._workers), tmp.exists()))
+        api._start_worker(lambda: finished.clear())
+        check('close: no new worker', True, finished.is_set())
+
+
+test_close_while_paused()
+
+
+def test_close_with_pending_gui_callback():
+    api = fresh_api()
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+    window = types.SimpleNamespace(destroy=closed.set)
+
+    def pending_callback():
+        entered.set()
+        release.wait(5)
+
+    api._start_worker(pending_callback)
+    check('close: pending GUI callback', True, entered.wait(3))
+    try:
+        check('close: keep event loop running', False, api._on_closing(window))
+        check('close: repeated request', False, api._on_closing(window))
+        check('close: wait for callback', False, closed.is_set())
+    finally:
+        release.set()
+    check('close: close after callback', True, closed.wait(3))
+    check('close: allow final close', None, api._on_closing(window))
+    api._finish_close()
+
+
+test_close_with_pending_gui_callback()
+
+
+def test_close_during_warmup():
+    api = fresh_api()
+    api._pub_cache_all = None
+    api._warming_labels = False
+    api._warm_labels_tries = 0
+    api._game_root = lambda: 'game'
+    api._disk_index = {'mods': {'G/A': {}}}
+    api._all_unit_maps = lambda: setattr(api, '_pub_cache_all', [])
+    del api._emit
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+    def evaluate(script):
+        entered.set()
+        release.wait(5)
+    window = types.SimpleNamespace(destroy=closed.set, evaluate_js=evaluate)
+    with patch.object(app, '_WINDOW', window), patch.object(app, '_CLOSE_GRACE_SECONDS', 0.02):
+        try:
+            api._warm_variant_labels()
+            check('warmup: JS entered', True, entered.wait(2))
+            check('warmup: managed', 1, len(api._workers))
+            check('warmup: defer closing', False, api._on_closing(window))
+            check('warmup: keep GUI for JS past grace period', False, closed.wait(0.1))
+        finally:
+            release.set()
+        check('warmup: closed after JS', True, closed.wait(2))
+        api._finish_close()
+
+
+def test_close_during_network_wait():
+    api = fresh_api()
+    release, closed = threading.Event(), threading.Event()
+    window = types.SimpleNamespace(destroy=closed.set)
+    with patch.object(app, '_CLOSE_GRACE_SECONDS', 0.02):
+        api._start_worker(release.wait, (5,))
+        try:
+            check('network: close requested', False, api._on_closing(window))
+            check('network: bounded window wait', True, closed.wait(1))
+            check('network: destroy allowed during cleanup', None, api._on_closing(window))
+        finally:
+            release.set()
+        api._finish_close()
+
+
+test_close_during_warmup()
+test_close_during_network_wait()
 
 print(f'\n===== ИТОГ: PASS={len(PASS)}  FAIL={len(FAIL)} =====')
 if FAIL:

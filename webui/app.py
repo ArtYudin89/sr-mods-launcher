@@ -99,12 +99,14 @@ try:
 except Exception:
     EMBEDDED_TOKEN = EMBEDDED_REPO = ''
 IS_RWT = bool(EMBEDDED_TOKEN)
+LAUNCHER_REPO = 'ArtYudin89/sr-mods-launcher'
+LAUNCHER_RELEASES = f'https://github.com/{LAUNCHER_REPO}/releases'
 
 # Версия лаунчера. Проверка самообновления сравнивает её с state/launcher_release.json
 # из репозитория ({version, url?, notes?}). url можно оставить пустым — тогда показ без
 # ссылки на скачивание (просто «доступна новая версия»).
 # ВНИМАНИЕ: при релизе выставить реальный следующий номер (текущий публичный > 0.13.1).
-LAUNCHER_VERSION = '0.32.1'
+LAUNCHER_VERSION = '0.32.2'
 RELEASE_REF = 'state/launcher_release.json'
 # Use the published archive and digest together. The archive includes native game files.
 XENOMODS_VERSION = '1.1.0'
@@ -250,6 +252,8 @@ def _is_base_game_path(rel):
 # pywebview сериализует js_api-объект, и .NET-окно в нём уводит в бесконечную
 # рекурсию (...AccessibilityObject.Bounds.Empty.Empty...) → зависание во frozen.
 _WINDOW = None
+_CLOSE_GRACE_SECONDS = 3.0
+_JS_CONDITION = threading.Condition()
 
 
 def fmt_date(iso):
@@ -350,13 +354,19 @@ class Api:
                 self._cleanup_downloads()
             except OSError:
                 pass  # The temporary directory finalizer retries at process exit.
-        if not _WINDOW:
-            return
+        with _JS_CONDITION:
+            if not _WINDOW or getattr(self, '_closing', False):
+                return
+            self._pending_js = getattr(self, '_pending_js', 0) + 1
         try:
             _WINDOW.evaluate_js(
                 f'window.__emit({json.dumps(event)}, {json.dumps(payload)})')
         except Exception:
             pass
+        finally:
+            with _JS_CONDITION:
+                self._pending_js -= 1
+                _JS_CONDITION.notify_all()
 
     def log(self, msg):
         self._emit('log', str(msg))
@@ -853,7 +863,7 @@ class Api:
                     self._warming_labels = False
             if getattr(self, '_remote_gen', 0) == gen and self._pub_cache_all is not None:
                 self._emit('tree_dirty')        # метки готовы → фронт перезапросит дерево
-        threading.Thread(target=bg, daemon=True).start()
+        self._start_worker(bg)
 
     def _detect_base_camp(self, unit_maps, disk_all):
         """Определить сборка установленной базы по sha: у какого base-пака (tier='base')
@@ -1068,7 +1078,7 @@ class Api:
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Проверка обновлений'})
-        threading.Thread(target=self._check_updates_worker, daemon=True).start()
+        self._start_worker(self._check_updates_worker)
         return {'ok': True}
 
     def _check_mercs(self, mods_dir):
@@ -1475,7 +1485,7 @@ class Api:
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Определение базы'})
-        threading.Thread(target=self._autodetect_base_worker, daemon=True).start()
+        self._start_worker(self._autodetect_base_worker)
         return {'ok': True}
 
     def _autodetect_base_worker(self):
@@ -1585,12 +1595,62 @@ class Api:
                     return str(c)
         return ''
 
+    def _start_worker(self, target, args=()):
+        # Reserve and start under the same lock used by the close handler.
+        with self._lock():
+            if getattr(self, '_closing', False):
+                self._cancel.set()
+                return
+            workers = self.__dict__.setdefault('_workers', set())
+            workers.difference_update([t for t in workers if not t.is_alive()])
+            thread = threading.Thread(target=target, args=args, daemon=False)
+            thread.start()
+            workers.add(thread)
+
+    def _on_closing(self, window=None):
+        with self._lock():
+            with _JS_CONDITION:
+                self._closing = True
+                pending_js = getattr(self, '_pending_js', 0)
+            self._cancel.set()
+            self._paused.clear()
+            active = [t for t in getattr(self, '_workers', ()) if t.is_alive()]
+            if window is None or getattr(self, '_close_ready', False) or not (active or pending_js):
+                return
+            # EdgeChromium.evaluate_js waits for a GUI callback. Keep the event loop
+            # alive until workers already inside it return, then close just once.
+            if not getattr(self, '_close_pending', False):
+                self._close_pending = True
+
+                def close_after_workers():
+                    deadline = time.monotonic() + _CLOSE_GRACE_SECONDS
+                    for thread in active:
+                        thread.join(max(0, deadline - time.monotonic()))
+                    # Network reads can finish after the window closes. Only a
+                    # JS call already in flight still needs the GUI event loop.
+                    with _JS_CONDITION:
+                        _JS_CONDITION.wait_for(lambda: not getattr(self, '_pending_js', 0))
+                        self._close_ready = True
+                    window.destroy()
+
+                threading.Thread(target=close_after_workers, daemon=False).start()
+            return False
+
+    def _finish_close(self):
+        # Also handle a GUI failure that bypassed the closing event.
+        self._on_closing()
+        for thread in getattr(self, '_workers', ()):
+            thread.join()
+        self._cleanup_downloads()
+
     def should_cancel(self):
         """Кооперативная точка отмены — И ПАУЗЫ. Ядро дёргает её в каждом цикле
         (по мегабайту скачивания, по файлу, между ретраями), поэтому пауза = просто
         не возвращать управление, пока игрок не нажмёт «Продолжить». Отмена во время
         паузы срабатывает сразу. Соединение может отвалиться по таймауту сервера —
         на возобновлении _with_retries перекачает текущую часть заново."""
+        if getattr(self, '_closing', False):
+            return True
         while self._paused.is_set() and not self._cancel.is_set():
             time.sleep(0.2)
         return self._cancel.is_set()
@@ -1696,27 +1756,29 @@ class Api:
         self._clean_stale_update()
         try:
             info = core._fetch_json(RELEASE_REF, self._repo(), self._token())
+            self._launcher_repo(info)
+            latest = self._launcher_tag(info)[1:]
+            upd = _ver_tuple(latest) > _ver_tuple(LAUNCHER_VERSION)
         except Exception as e:
-            return {'ok': False, 'error': str(e)}
-        latest = str(info.get('version', '')).strip()
-        upd = bool(latest) and _ver_tuple(latest) > _ver_tuple(LAUNCHER_VERSION)
+            return {'ok': False, 'update': False, 'error': str(e)}
         return {'ok': True, 'update': upd, 'version': latest,
-                'current': LAUNCHER_VERSION, 'url': info.get('url', ''),
+                'current': LAUNCHER_VERSION, 'url': LAUNCHER_RELEASES,
                 'notes': info.get('notes', ''),
                 'can_auto': bool(FROZEN)}    # авто-обновление доступно только в .exe-сборке
 
     @staticmethod
     def _launcher_repo(info):
-        """owner/repo лаунчера: из поля repo релиз-json или из его github-url; иначе дефолт."""
-        slug = (info or {}).get('repo')
-        if slug:
-            return slug
-        url = (info or {}).get('url', '')
-        if 'github.com/' in url:
-            parts = url.split('github.com/', 1)[1].split('/')
-            if len(parts) >= 2:
-                return f'{parts[0]}/{parts[1]}'
-        return 'ArtYudin89/sr-mods-launcher'
+        if info.get('repo', LAUNCHER_REPO) != LAUNCHER_REPO:
+            raise ValueError('Неизвестный репозиторий лаунчера')
+        return LAUNCHER_REPO
+
+    @staticmethod
+    def _launcher_tag(info):
+        ver = str(info.get('version', '')).strip()
+        tag = ver if ver.startswith('v') else 'v' + ver
+        if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', tag) or info.get('tag', tag) != tag:
+            raise ValueError('Неверная метка выпуска')
+        return tag
 
     def download_self_update(self):
         """Скачать новую версию лаунчера и применить её (заменить .exe и перезапуститься).
@@ -1731,7 +1793,7 @@ class Api:
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Обновление лаунчера'})
-        threading.Thread(target=self._self_update_worker, daemon=True).start()
+        self._start_worker(self._self_update_worker)
         return {'ok': True}
 
     def _self_update_worker(self):
@@ -1739,17 +1801,18 @@ class Api:
         info = {}
         try:
             info = core._fetch_json(RELEASE_REF, self._repo(), self._token())
-            ver = str(info.get('version', '')).strip()
-            tag = ver if ver.startswith('v') else 'v' + ver
             repo = self._launcher_repo(info)
+            tag = self._launcher_tag(info)
+            ver = tag[1:]
+            if _ver_tuple(ver) <= _ver_tuple(LAUNCHER_VERSION):
+                raise ValueError('Версия выпуска не новее установленной')
             want = 'SRModsLauncher-RWT.exe' if IS_RWT else 'SRModsLauncher.exe'
             self.log(f'Смотрю, что за новая версия лаунчера ({tag}) …')
             rel = core.release_by_tag(repo, tag, self._token())
             assets = rel.get('assets', [])
-            asset = next((a for a in assets if a['name'].lower() == want.lower()), None) \
-                or next((a for a in assets if a['name'].lower().endswith('.exe')), None)
+            asset = next((a for a in assets if a.get('name') == want), None)
             if not asset:
-                raise RuntimeError('в релизе нет .exe-файла для скачивания')
+                raise RuntimeError(f'в релизе нет {want}')
             cur = Path(sys.executable).resolve()
             newexe = cur.with_name(cur.stem + '.new.exe')
             if newexe.exists():
@@ -1760,11 +1823,21 @@ class Api:
             def pcb(done, tot):
                 self._emit('progress', {'pct': round(done / tot * 100) if tot else 0,
                                         'mode': 'pct'})
-            core.download_asset(asset, self._token(), str(newexe),
-                                progress_cb=pcb, should_cancel=self.should_cancel)
-            if not newexe.exists() or newexe.stat().st_size < (1 << 20):
-                raise RuntimeError('скачанный файл слишком мал или повреждён')
-            core.spawn_self_replace(cur, newexe, self.log)
+            try:
+                digest = asset.get('digest') or ''
+                if not re.fullmatch(r'sha256:[0-9a-fA-F]{64}', digest):
+                    raise RuntimeError('GitHub не вернул SHA-256 файла')
+                core.download_asset(asset, self._token(), str(newexe),
+                                    progress_cb=pcb, should_cancel=self.should_cancel)
+                if newexe.stat().st_size < (1 << 20):
+                    raise RuntimeError('скачанный файл слишком мал или повреждён')
+                if core.file_sha256(newexe) != digest[7:].lower():
+                    raise RuntimeError('SHA-256 скачанного файла не совпадает с GitHub')
+                core._check_cancel(self.should_cancel)
+                core.spawn_self_replace(cur, newexe, self.log)
+            except BaseException:
+                newexe.unlink(missing_ok=True)
+                raise
             self._emit('op_end', {'status': 'Перезапуск…'})
             self._emit('self_update_applying', {'version': ver})
             self.log(f'Обновление до v{ver} готово. Лаунчер перезапускается…')
@@ -1782,7 +1855,7 @@ class Api:
         except Exception as e:
             self.log(f'Не удалось обновить автоматически: {e}. Откройте страницу релиза вручную.')
             self._emit('op_end', {'status': 'Ошибка'})
-            self._emit('self_update_failed', {'url': info.get('url', '')})
+            self._emit('self_update_failed', {'url': LAUNCHER_RELEASES})
             self.busy = False
 
     # ───────── сборка дерева ─────────
@@ -3255,7 +3328,7 @@ class Api:
             finally:
                 if getattr(self, '_cat_loading_gen', None) == gen:
                     self._cat_loading = False
-        threading.Thread(target=bg, daemon=True).start()
+        self._start_worker(bg)
 
     # ───────── настройки/профили ─────────
     def set_theme(self, theme):
@@ -4023,7 +4096,7 @@ class Api:
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Установка'})
-        threading.Thread(target=self._install_worker, args=(indices,), daemon=True).start()
+        self._start_worker(self._install_worker, args=(indices,))
         return {'ok': True}
 
     # колбэки прогресса → фронт
@@ -4247,7 +4320,7 @@ class Api:
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': f'Установка {name}'})
-        threading.Thread(target=worker, args=(mods_dir, *args), daemon=True).start()
+        self._start_worker(worker, args=(mods_dir, *args))
         return {'ok': True}
 
     def _apply_mercs(self, mods_dir, *, from_search=False):
@@ -4549,6 +4622,7 @@ class Api:
         elif m.get('type') == 'unit':
             self._pack_ctx = m.get('name', m.get('unit', ''))
             ff, fidx = self._fork_unit_overlay(m['camp'], m['unit'])
+            pack = self._pack_by_name(m['unit']) or m
             stats = core.reconstruct_unit(
                 m['repo'], m['camp'], m['unit'], mods_dir, tok,
                 self._progress, self.log, tmp_dir=self._download_dir(), mod=m.get('mod') or None,
@@ -4556,6 +4630,8 @@ class Api:
                 part_cb=self._part_progress, byte_cb=self._byte_progress,
                 chunk_cb=self._chunk_progress, vlog=self.vlog,
                 skip_present=True,             # «починка»: сверка хешей, качаем только отличия
+                is_fix=bool(pack.get('fix_parent') or core.is_fix_tier(pack.get('tier'))
+                            or m['unit'] in (getattr(self, '_fixparent', None) or {})),
                 fork_files=ff, fork_index=fidx, skip_mods=protected)
             if isinstance(stats, dict) and stats.get('missing'):
                 return {'ok': False, 'stats': stats,
@@ -4613,7 +4689,7 @@ class Api:
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Установка профиля'})
-        threading.Thread(target=self._resolve_set_worker, daemon=True).start()
+        self._start_worker(self._resolve_set_worker)
         return {'ok': True}
 
     def _resolve_set_worker(self):
@@ -4685,7 +4761,7 @@ class Api:
         if not ps:
             return {'ok': False}
         self._pending_set = None
-        threading.Thread(target=self._install_set_worker, args=(ps,), daemon=True).start()
+        self._start_worker(self._install_set_worker, args=(ps,))
         return {'ok': True}
 
     def cancel_deps(self):
@@ -4913,7 +4989,8 @@ class Api:
         метки берём у варианта ИМЕННО этой сборки (redux→Pol*, orig/uni→Shu*), чтобы в
         диалоге не показывались Shu*-названия для redux-пака."""
         try:
-            keys = core.list_unit_mods(self._repo(), camp, unit, self._token())
+            keys = core.list_unit_mods(self._repo(), camp, unit, self._token(),
+                                       mods_dir=self._mods_dir() if self._game_root() else None)
         except Exception as e:
             return {'ok': False, 'error': str(e)}
         added = self._profile_mod_ids()
@@ -5167,7 +5244,7 @@ class Api:
                      f'кнопкой «Установить».')
         if frozen:
             self.log(f'Пропускаю {frozen} с пометкой 🔒 «не обновлять».')
-        threading.Thread(target=self._merge_next, daemon=True).start()
+        self._start_worker(self._merge_next)
         return {'ok': True}
 
     def _finish_merge_series(self):
@@ -5257,8 +5334,7 @@ class Api:
                      f'в этом обновлении.')
             pm = self._pending_merge
             self._pending_merge = None
-            threading.Thread(target=self._apply_merge_worker, args=(pm, auto),
-                             daemon=True).start()
+            self._start_worker(self._apply_merge_worker, args=(pm, auto))
             return False
         # Тихий режим (по умолчанию): бесконфликтный апдейт применяем БЕЗ окна — все
         # действия автоматические и безопасные, спрашивать нечего. Окно всплывает только
@@ -5269,8 +5345,7 @@ class Api:
             self.log(f'{plan.get("id")}: спорных файлов нет — обновляю сразу, '
                      f'ничего не спрашивая.')
             # в итоговый тост «обновлён» мод попадёт только после удачного применения
-            threading.Thread(target=self._apply_merge_worker, args=(pm, {}, True),
-                             daemon=True).start()
+            self._start_worker(self._apply_merge_worker, args=(pm, {}, True))
             return False
         self._emit('merge_plan', self._serialize_plan(plan))
         return False
@@ -5640,7 +5715,7 @@ class Api:
             return {'ok': False, 'error': 'Этим модом управляет Universe Mercs.'}
         self._previewing = True
         self._cancel.clear()      # предпросмотр вне очереди обновления — не отменён
-        threading.Thread(target=self._preview_worker, args=(target,), daemon=True).start()
+        self._start_worker(self._preview_worker, args=(target,))
         return {'ok': True}
 
     def _preview_worker(self, target):
@@ -5805,8 +5880,7 @@ class Api:
                             or core.default_decision(r['status'], has_snap, snap_corrupt))
                     if code:
                         self._merge_remember[r['status']] = code
-        threading.Thread(target=self._apply_merge_worker, args=(pm, decisions),
-                         daemon=True).start()
+        self._start_worker(self._apply_merge_worker, args=(pm, decisions))
         return {'ok': True}
 
     def merge_skip(self, freeze=False):
@@ -5956,7 +6030,7 @@ class Api:
         self._cancel.clear()
         self._begin_op()
         self._emit('op_begin', {'name': 'Индексация'})
-        threading.Thread(target=self._reindex_worker, daemon=True).start()
+        self._start_worker(self._reindex_worker)
         return {'ok': True}
 
     def _reindex_worker(self):
@@ -6341,7 +6415,11 @@ def main():
     _WINDOW = webview.create_window(
         'SR Mods Launcher', str(index), js_api=api,
         width=1180, height=780, min_size=(960, 640))
-    webview.start(debug=('--debug' in sys.argv))
+    _WINDOW.events.closing += api._on_closing
+    try:
+        webview.start(debug=('--debug' in sys.argv))
+    finally:
+        api._finish_close()
 
 
 if __name__ == '__main__':
